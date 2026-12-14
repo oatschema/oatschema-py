@@ -3,7 +3,6 @@
 
 import copyreg
 import hashlib
-import marshal
 import math
 import pickle
 import re
@@ -110,7 +109,7 @@ def _surrogates(record: Any) -> Iterator[tuple[str | int, ...]]:
             if not _well_formed(value):
                 yield path
         elif isinstance(value, dict):
-            for key, item in reversed(value.items()):
+            for key, item in reversed(dict.items(value)):
                 if isinstance(key, str) and not _well_formed(key):
                     yield (*path, key)
                 stack.append((item, (*path, key)))
@@ -118,15 +117,55 @@ def _surrogates(record: Any) -> Iterator[tuple[str | int, ...]]:
             stack.extend(((value[index], (*path, index)) for index in range(len(value) - 1, -1, -1)))
 
 
-def _encoded(record: Any) -> bytes | None:
+class _PlainPickler(pickle.Pickler):
+    def reducer_override(self, obj: Any) -> Any:
+        raise ValueError
+
+
+class _SurrogateScan:
+    __slots__ = ("found", "tail")
+
+    def __init__(self) -> None:
+        self.found = False
+        self.tail = b""
+
+    def write(self, data: Any) -> None:
+        if self.found:
+            return
+        if self.tail:
+            data = self.tail + data
+        self.found = _ENCODED_SURROGATE.search(data) is not None
+        self.tail = bytes(data[-2:])
+
+
+_PICKLERS: list[tuple[_SurrogateScan, _PlainPickler]] = []
+
+
+def _scanned(record: Any) -> bool | None:
+    """Pickle ``record``, keeping nothing, if it holds only exact built-in types and no cycle.
+
+    Returns whether the pickle may hold an unpaired surrogate, or ``None`` if ``record`` holds something else
+    (a subclass, an enum, a ``Decimal``, a cycle) or is too deep to pickle.
+    """
     try:
-        return marshal.dumps(record)
-    except ValueError:
+        scan, pickler = _PICKLERS.pop()
+    except IndexError:
+        scan = _SurrogateScan()
+        pickler = _PlainPickler(scan, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+    else:
+        scan.found = False
+        scan.tail = b""
+    try:
+        pickler.dump(record)
+    except Exception:
         return None
+    _PICKLERS.append((scan, pickler))
+    return scan.found
 
 
-def _surrogate_paths(record: Any, encoded: bytes | None) -> Iterator[tuple[str | int, ...]]:
-    if encoded is not None and _ENCODED_SURROGATE.search(encoded) is None:
+def _surrogate_paths(record: Any, scanned: bool | None) -> Iterator[tuple[str | int, ...]]:
+    if scanned is False:
         return iter(())
     return _surrogates(record)
 
@@ -311,7 +350,7 @@ def compile_schema(schema: dict[str, Any], *, check_formats: bool) -> "jsonschem
 
 def has_surrogate(record: Any) -> bool:
     """Return whether a string or property name in ``record`` holds an unpaired surrogate."""
-    return next(_surrogate_paths(record, _encoded(record)), None) is not None
+    return next(_surrogate_paths(record, _scanned(record)), None) is not None
 
 
 @lru_cache(maxsize=1)
@@ -326,18 +365,13 @@ def _reads_as_json(record: Any) -> bool:
         return False
 
 
-class _Discard:
-    def write(self, data: bytes) -> None:
-        pass
-
-
 class _Admitted:
-    __slots__ = ("encoded", "record", "walked")
+    __slots__ = ("record", "scanned", "walked")
 
     def __init__(self, record: Any) -> None:
         self.record = record
-        self.encoded = _encoded(record)
-        self.walked = self.encoded is None
+        self.scanned = _scanned(record)
+        self.walked = self.scanned is None
         if self.walked:
             check_json_data(record)
 
@@ -346,24 +380,18 @@ class _Admitted:
         """Admit ``record`` without checking it, for a record built of plain JSON data with no cycles."""
         admitted = cls.__new__(cls)
         admitted.record = record
-        admitted.encoded = _encoded(record)
+        admitted.scanned = _scanned(record)
         admitted.walked = True
         return admitted
 
     def surrogates(self) -> Iterator[tuple[str | int, ...]]:
-        return _surrogate_paths(self.record, self.encoded)
+        return _surrogate_paths(self.record, self.scanned)
 
     def confirm(self) -> None:
         if self.walked:
             return
         self.walked = True
         if not _reads_as_json(self.record):
-            check_json_data(self.record)
-        pickler = pickle.Pickler(_Discard(), pickle.HIGHEST_PROTOCOL)
-        pickler.fast = True
-        try:
-            pickler.dump(self.record)
-        except (ValueError, RecursionError):
             check_json_data(self.record)
 
 

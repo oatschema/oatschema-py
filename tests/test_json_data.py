@@ -5,6 +5,7 @@ import copy
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -159,6 +160,12 @@ def type_name(value: Any) -> str:
     return kind.__qualname__ if kind.__module__ == "builtins" else f"{kind.__module__}.{kind.__qualname__}"
 
 
+def described(value: Any) -> str:
+    if np is not None and isinstance(value, np.ndarray):
+        return f"{type_name(value)} of dtype {value.dtype}"
+    return type_name(value)
+
+
 def assert_plain(value: Any) -> None:
     assert type(value) in (dict, list, str, int, float, bool, type(None)), type(value)
     if type(value) is dict:
@@ -292,7 +299,7 @@ def test_to_json_data_refuses_a_value_with_no_exact_json_form(value: Any, place:
     with pytest.raises(TypeError) as caught:
         to_json_data(place.build(value))
     assert str(caught.value) == (
-        f"the value at /{place.path} has type {type_name(value)}, which has no exact JSON form; "
+        f"the value at /{place.path} has type {described(value)}, which has no exact JSON form; "
         "a record must be JSON data (dict, list, str, int, float, bool or None)"
     )
 
@@ -367,7 +374,7 @@ def test_validators_tell_you_to_convert_a_value_with_an_exact_json_form(
         with pytest.raises(TypeError) as caught:
             call()
         assert str(caught.value) == (
-            f"the value at /{place.path} has type {type_name(value)}, not a JSON type; convert the record with "
+            f"the value at /{place.path} has type {described(value)}, not a JSON type; convert the record with "
             "oatschema.to_json_data(record), which keeps every value exactly"
         )
         assert "not JSON data" not in str(caught.value)
@@ -380,7 +387,7 @@ def test_validators_tell_you_to_convert_a_value_with_an_exact_json_form(
 def test_every_entry_point_refuses_a_value_with_no_exact_json_form(value: Any, place: Place, version: str) -> None:
     record = place.build(value)
     message = (
-        f"the value at /{place.path} has type {type_name(value)}, which has no exact JSON form; "
+        f"the value at /{place.path} has type {described(value)}, which has no exact JSON form; "
         "a record must be JSON data (dict, list, str, int, float, bool or None)"
     )
     for call in every_entry_point(record, place.name, version):
@@ -521,7 +528,7 @@ def test_a_value_is_found_at_any_depth(depth: int) -> None:
         for call in validators(nested(value), "classification", "0.9.0"):
             with pytest.raises(TypeError) as caught:
                 call()
-            assert str(caught.value).startswith(f"the value at /{path} has type {type_name(value)}")
+            assert str(caught.value).startswith(f"the value at /{path} has type {described(value)}")
             assert message in str(caught.value) and len(str(caught.value)) < 1200
     assert is_valid(to_json_data(nested(Text("a"))), "classification") is False
 
@@ -646,3 +653,248 @@ def test_every_entry_point_gives_the_same_path_for_a_cycle(version: str) -> None
         for call in every_entry_point(record, "classification", version):
             with pytest.raises(TypeError, match=message):
                 call()
+
+
+def test_check_numbers_reports_an_object_whose_property_names_it_converts() -> None:
+    for key in (Text("label"), Field.LABEL, *([np.str_("label")] if np is not None else [])):
+        label = {key: "cat", "score": Real(0.5)}
+        checked = check_numbers({"labels": [label]}, "classification")
+        assert checked.record == {"labels": [{"label": "cat", "score": 0.5}]}
+        assert [type(name) for name in checked.record["labels"][0]] == [str, str]
+        assert [(item.path, item.before is label) for item in checked.converted] == [
+            (("labels", 0, "score"), False),
+            (("labels", 0), True),
+        ]
+        assert checked.converted[1].after == {"label": "cat", "score": 0.5}
+
+
+def test_check_numbers_reports_converted_property_names_where_no_schema_describes_them() -> None:
+    from oatschema._numbers import _planner, _resolve, _Walk
+
+    walk = _Walk()
+    inner = {Text("b"): 1}
+    checked = walk.visit(
+        {"a": [inner], Text("c"): 2}, _planner("classification", "0.9.0").top.child("extra"), ("x",), None, None
+    )
+    assert checked == {"a": [{"b": 1}], "c": 2}
+    assert [_resolve(item.path) for item in walk.converted] == [("x", "a", 0), ("x",)]
+    assert walk.converted[0].before is inner
+
+
+def test_a_container_check_numbers_converts_is_reported_once() -> None:
+    from oatschema._numbers import _planner, _resolve, _Walk
+
+    extra = _planner("classification", "0.9.0").top.child("extra")
+    values: list[Any] = [(1, [2]), OrderedDict(a=[1]), Words([1])]
+    if np is not None:
+        values.append(np.array([[1, 2]]))
+    for value in values:
+        walk = _Walk()
+        walk.visit(value, extra, ("x",), None, None)
+        assert [_resolve(item.path) for item in walk.converted] == [("x",)]
+        assert walk.converted[0].before is value
+
+
+def _reordered(**values: Any) -> OrderedDict[str, Any]:
+    mapping = OrderedDict(values)
+    mapping.move_to_end(next(iter(values)))
+    return mapping
+
+
+def test_to_json_data_keeps_the_order_of_a_mapping() -> None:
+    mapping = _reordered(a=1, b=[2], c={"d": 3})
+    assert list(mapping) == ["b", "c", "a"]
+    for record in (mapping, {"k": [mapping]}):
+        converted = to_json_data(record)
+        assert json.dumps(converted) == json.dumps(record)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_check_numbers_keeps_the_order_of_a_mapping_and_of_what_it_reports(version: str) -> None:
+    attributes = _reordered(a=float("nan"), b=float("inf"), c=Real(0.5), d=Text("x"))
+    label = _reordered(label="cat", score=0.5, attributes=attributes)
+    with pytest.warns(oatschema.DroppedNumberWarning, match=r"/labels/0/attributes/b .*/labels/0/attributes/a "):
+        checked = check_numbers({"labels": [label]}, "classification", version)
+    assert list(checked.record["labels"][0]) == ["score", "attributes", "label"]
+    assert list(checked.record["labels"][0]["attributes"]) == ["c", "d"]
+    assert [item.path for item in checked.dropped] == [
+        ("labels", 0, "attributes", "b"),
+        ("labels", 0, "attributes", "a"),
+    ]
+    assert [item.path for item in checked.converted] == [
+        ("labels", 0, "attributes", "c"),
+        ("labels", 0, "attributes", "d"),
+        ("labels", 0, "attributes"),
+        ("labels", 0),
+    ]
+
+
+def test_check_numbers_keeps_the_order_of_a_mapping_no_schema_describes() -> None:
+    from oatschema._numbers import _planner, _resolve, _Walk
+
+    walk = _Walk()
+    checked = walk.visit(
+        {"m": _reordered(a=-0.0, b=-0.0)}, _planner("classification", "0.9.0").top.child("extra"), ("x",), None, None
+    )
+    assert list(checked["m"]) == ["b", "a"]
+    assert [_resolve(item.path) for item in walk.converted] == [("x", "m", "b"), ("x", "m", "a"), ("x", "m")]
+
+
+def test_numpy_string_dtype_arrays_are_converted() -> None:
+    if np is None or not hasattr(np, "dtypes") or not hasattr(np.dtypes, "StringDType"):
+        pytest.skip("needs numpy's StringDType")
+    string = np.dtypes.StringDType
+    for array, plain in (
+        (np.array(["cat", "dog"], dtype=string()), ["cat", "dog"]),
+        (np.array([["cat"], [None]], dtype=string(na_object=None)), [["cat"], [None]]),
+        (np.array(["cat", "NA"], dtype=string(na_object="NA")), ["cat", "NA"]),
+    ):
+        converted = to_json_data({"k": array})
+        assert converted == {"k": plain}
+        assert_plain(converted)
+        with pytest.raises(TypeError, match=r"has type numpy\.ndarray of dtype StringDType\(.*\), not a JSON type"):
+            is_valid({"labels": [], "vocabulary": array}, "classification")
+    checked = check_numbers({"labels": [], "vocabulary": np.array(["cat"], dtype=string())}, "classification")
+    assert checked.record["vocabulary"] == ["cat"]
+    assert [item.path for item in checked.converted] == [("vocabulary",)]
+    odd = np.array(["cat"], dtype=string(na_object=np.int64(3)))
+    message = (
+        r"^the value at /k has type numpy\.ndarray of dtype StringDType\(na_object=.*\), whose missing-value marker "
+        r"has type numpy\.int64, not a JSON type; a record must be JSON data"
+    )
+    with pytest.raises(TypeError, match=message):
+        to_json_data({"k": odd})
+
+
+@pytest.mark.parametrize("dtype", ["object", "complex128", "datetime64[s]", "S3", "V4"])
+def test_an_array_with_no_exact_json_form_is_refused_naming_its_dtype(dtype: str) -> None:
+    if np is None:
+        pytest.skip("needs numpy")
+    array = np.zeros(2, dtype=dtype)
+    for call in (
+        lambda: to_json_data({"k": array}),
+        *every_entry_point({"labels": [], "attributes": {"k": array}}, "classification", "0.9.0"),
+    ):
+        with pytest.raises(
+            TypeError, match=rf"has type numpy\.ndarray of dtype {re.escape(str(array.dtype))}, which has no exact"
+        ):
+            call()
+
+
+def test_numpy_longdouble_is_converted_only_where_it_is_a_double() -> None:
+    if np is None:
+        pytest.skip("needs numpy")
+    value = np.longdouble(0.1)
+    if np.dtype(np.longdouble).itemsize <= 8:
+        assert to_json_data([value]) == [0.1]
+    else:
+        with pytest.raises(TypeError, match="numpy.longdouble, which has no exact JSON form"):
+            to_json_data([value])
+
+
+class Labelled(str, Enum):
+    def __new__(cls, text: str, value: Any) -> "Labelled":
+        member = str.__new__(cls, text)
+        member._value_ = value
+        return member
+
+    CAT = ("cat", 3)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    ("member", "kinds"),
+    [(Labelled.CAT, "a str but whose value is of type int")],
+)
+def test_an_enum_member_whose_value_has_another_type_is_refused_everywhere(
+    member: Enum, kinds: str, version: str
+) -> None:
+    message = rf"has type {type_name(member)}, an enum member that is {kinds}, so it has no single JSON form"
+    with pytest.raises(TypeError, match=message):
+        to_json_data({"k": member})
+    for call in every_entry_point({"labels": [], "attributes": {"k": member}}, "classification", version):
+        with pytest.raises(TypeError, match=message):
+            call()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_an_enum_property_name_whose_value_is_not_a_str_is_refused_everywhere(version: str) -> None:
+    message = (
+        rf"property name in the object at /labels/0 has type {type_name(Labelled.CAT)}, an enum member that is a str"
+    )
+    with pytest.raises(TypeError, match=message):
+        to_json_data({"labels": [{Labelled.CAT: "x"}]})
+    for call in every_entry_point({"labels": [{Labelled.CAT: "x"}]}, "classification", version):
+        with pytest.raises(TypeError, match=message):
+            call()
+
+
+class Exported(dict[str, Any]):
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(b"x")
+
+
+class ExportedColour(Enum):
+    RED = "red"
+
+    def __buffer__(self, flags: int) -> memoryview:
+        return memoryview(b"x")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_an_object_that_exports_a_buffer_gets_the_same_verdict(version: str) -> None:
+    for record, path in (
+        ({"labels": [Exported(label="cat", score=Decimal("0.5"))]}, "labels/0/score"),
+        ({"labels": [{"label": ExportedColour.RED}]}, "labels/0/label"),
+    ):
+        with pytest.raises(TypeError, match=f"^the value at /{path} has type .*, which has no exact JSON form"):
+            to_json_data(record)
+        for call in every_entry_point(record, "classification", version):
+            with pytest.raises(TypeError, match=f"^the value at /{path} has type .*, which has no exact JSON form"):
+                call()
+    assert is_valid({"labels": [Exported(label="\ud800")]}, "classification", version) is False
+
+
+class Hiding(dict[str, Any]):
+    def items(self) -> Any:
+        return [(key, value) for key, value in dict.items(self) if key != "score"]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_validators_read_what_a_dict_subclass_holds_not_what_its_items_method_says(version: str) -> None:
+    record = {"labels": [Hiding(label="cat", score=Decimal("0.5"))]}
+    for call in validators(record, "classification", version):
+        with pytest.raises(TypeError, match="^the value at /labels/0/score has type decimal.Decimal"):
+            call()
+    assert is_valid({"labels": [Hiding(label="cat", score="\ud800")]}, "classification", version) is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="needs __buffer__")
+def test_a_pickle_buffer_is_refused_with_its_path() -> None:
+    import pickle
+
+    value = pickle.PickleBuffer(Exported())
+    for call in every_entry_point({"labels": [], "attributes": {"k": value}}, "classification", "0.9.0"):
+        with pytest.raises(TypeError, match="^the value at /attributes/k has type pickle.PickleBuffer, which has no"):
+            call()
+
+
+def test_shared_values_are_checked_without_a_copy_of_each() -> None:
+    import tracemalloc
+
+    attributes = {f"k{index}": "v" * 64 for index in range(16)}
+    record = {"labels": [{"label": "cat", "attributes": attributes} for _ in range(10_000)]}
+    tracemalloc.start()
+    try:
+        assert is_valid(record, "classification") is True
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 2_000_000
+
+
+@pytest.mark.parametrize("before", [0, 1, 2, 65_530, 65_533, 65_534, 65_535, 65_536, 200_000])
+def test_a_surrogate_is_found_wherever_the_record_is_split_into_chunks(before: int) -> None:
+    for text in ("a" * before + "\ud800", "a" * before + "\ud800" + "b" * 70_000):
+        record = {"labels": [{"label": "cat"}], "vocabulary": ["x" * before, text]}
+        assert is_valid(record, "classification") is False

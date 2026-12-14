@@ -17,6 +17,7 @@ from oatschema._json import (
     convert_key,
     convert_value,
     duplicate_keys,
+    mapping_items,
     format_path,
     no_json_form,
     shorten,
@@ -300,7 +301,7 @@ class _Planner:
 
 
 class _Frame:
-    __slots__ = ("base", "entries", "original", "parent", "plain", "result", "slot")
+    __slots__ = ("base", "entries", "keys_changed", "original", "parent", "plain", "result", "size", "slot")
 
     def __init__(self, original: Any, plain: Any, parent: "_Frame | None", slot: Any, base: _Path = ()) -> None:
         self.original = original
@@ -309,7 +310,14 @@ class _Frame:
         self.slot = slot
         self.base = base
         self.result: Any = {} if isinstance(plain, dict) else []
-        self.entries = iter(dict.items(plain)) if isinstance(plain, dict) else enumerate(plain)
+        self.keys_changed = False
+        self.size = 0
+        if isinstance(plain, dict):
+            items = mapping_items(plain)
+            self.size = len(items)
+            self.entries: Iterator[tuple[Any, Any]] = iter(items)
+        else:
+            self.entries = enumerate(plain)
 
     def path(self) -> _Path:
         slots = []
@@ -326,12 +334,12 @@ class _Frame:
             self.result.append(value)
 
     def finish(self) -> Any:
-        if isinstance(self.result, dict) and len(self.result) != dict.__len__(self.plain):
+        if isinstance(self.result, dict) and len(self.result) != self.size:
             raise duplicate_keys(self.path(), self.original)
         return self.result
 
     def changed(self) -> bool:
-        return self.plain is not self.original or type(self.plain) not in _PLAIN_CONTAINERS
+        return self.keys_changed or self.plain is not self.original or type(self.plain) not in _PLAIN_CONTAINERS
 
 
 class _Cycle(Exception):
@@ -348,8 +356,9 @@ class _Walk:
     def visit(self, value: Any, plan: _Plan, path: _Location, parent: dict[Any, Any] | None, key: Any) -> Any:
         plain = _plain(value, path)
         if isinstance(plain, (dict, list, tuple)) and plan.empty:
-            checked: Any = self.visit_free(plain, plan, _resolve(path))
-        elif isinstance(plain, dict):
+            return self.visit_free(plain, plan, _resolve(path), value)
+        checked: Any
+        if isinstance(plain, dict):
             checked = self.visit_object(plain, plan, _resolve(path))
         elif isinstance(plain, (list, tuple)):
             checked = self.visit_array(plain, plan, _resolve(path))
@@ -367,7 +376,8 @@ class _Walk:
 
     def visit_object(self, value: dict[Any, Any], plan: _Plan, path: _Path) -> dict[Any, Any]:
         if (
-            len(value) > _WIDE
+            type(value) is dict
+            and len(value) > _WIDE
             and plan.properties.isdisjoint(value)
             and set(map(type, value)) == {str}
             and plan.extra_plan().keeps_all(list(value.values()))
@@ -375,9 +385,12 @@ class _Walk:
             return dict(value)
         result: dict[Any, Any] = {}
         known = plan.known
-        for key, item in dict.items(value):
+        items = mapping_items(value)
+        keys_changed = False
+        for key, item in items:
             if type(key) is not str:
                 key = _key(key, path)
+                keys_changed = True
             child = known.get(key) or plan.child(key)
             kind = type(item)
             if kind is float:
@@ -395,8 +408,10 @@ class _Walk:
                 result[key] = self.visit_object(item, child, (*path, key))
                 continue
             result[key] = self.visit(item, child, (*path, key), result, key)
-        if len(result) != dict.__len__(value):
+        if len(result) != len(items):
             raise duplicate_keys(path, value)
+        if keys_changed and type(value) is dict:
+            self.converted.append(_Change(path, value, result))
         return result
 
     def visit_array(self, value: list[Any] | tuple[Any, ...], plan: _Plan, path: _Path) -> list[Any]:
@@ -419,14 +434,17 @@ class _Walk:
                 append(self.visit(item, child, (*path, index), None, None))
         return result
 
-    def visit_free(self, value: dict[Any, Any] | list[Any] | tuple[Any, ...], plan: _Plan, path: _Path) -> Any:
-        frames = [_Frame(value, value, None, None, path)]
-        open_containers = {id(value)}
+    def visit_free(
+        self, value: dict[Any, Any] | list[Any] | tuple[Any, ...], plan: _Plan, path: _Path, original: Any
+    ) -> Any:
+        frames = [_Frame(original, value, None, None, path)]
+        open_containers = {id(value), id(original)}
         while True:
             frame = frames[-1]
             for slot, item in frame.entries:
                 if isinstance(frame.result, dict) and type(slot) is not str:
                     slot = _key(slot, _Where(frame))
+                    frame.keys_changed = True
                 if plan.keeps(item):
                     frame.place(slot, item)
                     continue
@@ -531,8 +549,8 @@ def _plain(value: Any, path: _Location) -> Any:
         return value
     try:
         return convert_value(value)
-    except NoJSONForm:
-        raise no_json_form(_resolve(path), value) from None
+    except NoJSONForm as error:
+        raise no_json_form(_resolve(path), value, error) from None
 
 
 def _key(key: Any, path: _Location) -> str:

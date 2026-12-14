@@ -34,29 +34,41 @@ def type_name(value: Any) -> str:
 
 
 class NoJSONForm(Exception):
-    """A value or property name with no exact JSON form."""
+    """A value or property name with no exact JSON form, and why, if the type alone doesn't say."""
+
+    def __init__(self, reason: str = "which has no exact JSON form") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class NotJSONType(Exception):
     """A value or property name with an exact JSON form, whose type is not a JSON type."""
 
 
-def no_json_form(path: tuple[str | int, ...], value: Any) -> TypeError:
+def _described(value: Any) -> str:
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(value, numpy.ndarray):
+        return f"{type_name(value)} of dtype {shorten(str(value.dtype), _PATH_PART_LIMIT)}"
+    return type_name(value)
+
+
+def no_json_form(path: tuple[str | int, ...], value: Any, error: NoJSONForm | None = None) -> TypeError:
+    reason = NoJSONForm().reason if error is None else error.reason
     return TypeError(
-        f"the value at /{format_path(path)} has type {type_name(value)}, which has no exact JSON form; "
+        f"the value at /{format_path(path)} has type {_described(value)}, {reason}; "
         f"a record must be JSON data ({_JSON_TYPES})"
     )
 
 
 def not_json_type(path: tuple[str | int, ...], value: Any) -> TypeError:
-    return TypeError(f"the value at /{format_path(path)} has type {type_name(value)}, not a JSON type; {_CONVERT}")
+    return TypeError(f"the value at /{format_path(path)} has type {_described(value)}, not a JSON type; {_CONVERT}")
 
 
 def bad_key(path: tuple[str | int, ...], key: Any, error: Exception) -> TypeError:
     where = f"a property name in the object at /{format_path(path)} has type {type_name(key)}"
-    if isinstance(error, NotJSONType):
-        return TypeError(f"{where}, not str; {_CONVERT}")
-    return TypeError(f"{where}, which has no exact JSON form; property names must be str")
+    if isinstance(error, NoJSONForm):
+        return TypeError(f"{where}, {error.reason}; property names must be str")
+    return TypeError(f"{where}, not str; {_CONVERT}")
 
 
 def contains_itself(path: tuple[str | int, ...], value: Any) -> TypeError:
@@ -79,8 +91,14 @@ def _enum_value(value: Enum) -> Any:
         if following is inner:
             raise NoJSONForm
         inner = following
-    if type(inner) in _ENUM_VALUES:
+    base = next((kind for kind in _ENUM_VALUES if isinstance(value, kind)), None)
+    if base is not None and type(inner) is base:
         return inner
+    if base is not None and type(inner) in _ENUM_VALUES:
+        raise NoJSONForm(
+            f"an enum member that is a {base.__name__} but whose value is of type {type(inner).__name__}, "
+            "so it has no single JSON form"
+        )
     raise NoJSONForm
 
 
@@ -90,8 +108,11 @@ def _refuse(value: Any) -> Any:
 
 def _array(value: Any) -> Any:
     numpy = sys.modules["numpy"]
-    kind = value.dtype.kind
-    if kind in "biuU" or (kind == "f" and value.dtype.itemsize <= 8):
+    dtype = value.dtype
+    kind = dtype.kind
+    if kind == "T" and hasattr(dtype, "na_object") and type(dtype.na_object) not in _SCALARS:
+        raise NoJSONForm(f"whose missing-value marker has type {type_name(dtype.na_object)}, not a JSON type")
+    if kind in "biuUT" or (kind == "f" and dtype.itemsize <= 8):
         return numpy.ndarray.tolist(value)
     raise NoJSONForm
 
@@ -186,6 +207,11 @@ def accepted_key(key: Any) -> str:
     raise NotJSONType
 
 
+def mapping_items(value: dict[Any, Any]) -> Any:
+    """Return the items of a dict in its own iteration order, the order ``json.dumps`` uses, as a sized collection."""
+    return dict.items(value) if type(value) is dict else list(value.items())
+
+
 def _is_container(value: Any) -> bool:
     return isinstance(value, (dict, list, tuple))
 
@@ -195,17 +221,20 @@ def _is_accepted_container(value: Any) -> bool:
 
 
 class _Frame:
-    __slots__ = ("entries", "is_object", "parent", "result", "slot", "source")
+    __slots__ = ("entries", "is_object", "parent", "result", "size", "slot", "source")
 
-    def __init__(self, source: Any, parent: "_Frame | None", slot: Any) -> None:
+    def __init__(self, source: Any, parent: "_Frame | None", slot: Any, *, raw: bool) -> None:
         self.source = source
         self.parent = parent
         self.slot = slot
         self.is_object = isinstance(source, dict)
         self.result: Any = {} if self.is_object else []
         self.entries: Iterator[tuple[Any, Any]]
+        self.size = 0
         if self.is_object:
-            self.entries = iter(dict.items(source))
+            items = dict.items(source) if raw else mapping_items(source)
+            self.size = len(items)
+            self.entries = iter(items)
         elif isinstance(source, list):
             self.entries = enumerate(list.__iter__(source))
         else:
@@ -238,12 +267,12 @@ def _walk(record: Any, value_of: Callable[[Any], Any], key_of: Callable[[Any], s
             return value_of(record)
         except NotJSONType:
             raise not_json_type((), record) from None
-        except NoJSONForm:
-            raise no_json_form((), record) from None
+        except NoJSONForm as error:
+            raise no_json_form((), record, error) from None
     flat = _copy_flat(record)
     if flat is not None:
         return flat
-    root = _Frame(record, None, None)
+    root = _Frame(record, None, None, raw=strict)
     frames = [root]
     open_containers = {id(record)}
     while frames:
@@ -264,7 +293,7 @@ def _walk(record: Any, value_of: Callable[[Any], Any], key_of: Callable[[Any], s
                 if flat is None:
                     if id(item) in open_containers:
                         raise contains_itself((*frame.path(), slot), item)
-                    child = _Frame(item, frame, slot)
+                    child = _Frame(item, frame, slot, raw=strict)
                     value = child.result
                     frames.append(child)
                     open_containers.add(id(item))
@@ -275,8 +304,8 @@ def _walk(record: Any, value_of: Callable[[Any], Any], key_of: Callable[[Any], s
                     value = value_of(item)
                 except NotJSONType:
                     raise not_json_type((*frame.path(), slot), item) from None
-                except NoJSONForm:
-                    raise no_json_form((*frame.path(), slot), item) from None
+                except NoJSONForm as error:
+                    raise no_json_form((*frame.path(), slot), item, error) from None
             if frame.is_object:
                 result[slot] = value
             else:
@@ -286,7 +315,7 @@ def _walk(record: Any, value_of: Callable[[Any], Any], key_of: Callable[[Any], s
         else:
             frames.pop()
             open_containers.discard(id(frame.source))
-            if frame.is_object and len(result) != dict.__len__(frame.source):
+            if frame.is_object and len(result) != frame.size:
                 raise duplicate_keys(frame.path(), frame.source)
     return root.result
 
@@ -299,9 +328,10 @@ def to_json_data(record: Any) -> Any:
     - numpy bool, integer and floating scalars and 0-d arrays, to ``bool``, ``int`` and ``float``,
       so a float32 becomes the float with the same value (``0.10000000149011612`` for ``float32(0.1)``);
     - numpy ``str_``, to ``str``;
-    - numpy bool, integer, floating and str arrays, to lists;
-    - subclasses of ``str``, ``int`` and ``float``, such as ``IntEnum`` and ``StrEnum`` members, to their plain value;
-    - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists;
+    - numpy bool, integer, floating and str arrays (dtype ``U``, and ``StringDType``), to lists;
+    - subclasses of ``str``, ``int`` and ``float``, such as ``IntEnum`` and ``StrEnum`` members, to their plain value
+      (an enum member becomes its value, which must have the member's own type);
+    - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists, keeping each mapping's own order;
     - property names whose type is a subclass of ``str``, such as numpy ``str_``, to ``str``.
 
     Nothing changes type otherwise, and nothing is rounded. NaN and infinities are floats, so they stay as they are:
@@ -309,8 +339,9 @@ def to_json_data(record: Any) -> Any:
 
     Raises:
         TypeError: a value or property name has no exact JSON form, such as a ``Decimal``, a ``datetime``,
-            a ``set``, ``bytes``, a numpy ``longdouble`` or ``datetime64``, a masked or object array,
-            an int property name, or a value that contains itself. The message gives its path and type.
+            a ``set``, ``bytes``, a numpy ``longdouble`` wider than a ``float``, a ``datetime64``, a masked or
+            object array, a str enum member whose value is an int, an int property name, or a value that contains
+            itself. The message gives its path and type.
     """
     return _walk(record, convert_value, convert_key, strict=False)
 

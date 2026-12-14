@@ -64,11 +64,11 @@ record = {"labels": [{"label": np.str_("cat"), "score": np.float32(0.1)}]}
 oatschema.to_json_data(record)  # {"labels": [{"label": "cat", "score": 0.10000000149011612}]}
 ```
 
-- numpy bool, integer and floating scalars and arrays become `bool`, `int`, `float` and lists, and numpy `str_` values and str arrays become `str`. A float32 becomes the float with the same value: `0.10000000149011612`, not `0.1`, which is a different number.
-- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. A `bool` stays a `bool`.
-- Tuples, and subclasses of `dict` and `list`, become dicts and lists. Property names that subclass `str`, such as numpy `str_`, become `str`.
+- numpy bool, integer and floating scalars and arrays become `bool`, `int`, `float` and lists, and numpy `str_` values and str arrays (dtype `U`, or `StringDType`) become `str`. A float32 becomes the float with the same value: `0.10000000149011612`, not `0.1`, which is a different number.
+- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value, which must have the member's own type: a `str` member whose value is an int is refused. A `bool` stays a `bool`.
+- Tuples, and subclasses of `dict` and `list`, become dicts and lists. A mapping keeps its own order, the one `json.dumps` uses. Property names that subclass `str`, such as numpy `str_`, become `str`.
 
-Nothing else changes type, and nothing is rounded. **A value with no exact JSON form is refused, never coerced:** a `Decimal`, `datetime`, `date`, `UUID`, `bytes`, `set` or complex number, a numpy `longdouble` or `datetime64`, a masked or object array, a property name that isn't a str, or a record that contains itself. `to_json_data` raises `TypeError`, naming the value's path and type:
+Nothing else changes type, and nothing is rounded. **A value with no exact JSON form is refused, never coerced:** a `Decimal`, `datetime`, `date`, `UUID`, `bytes`, `set` or complex number, a numpy `longdouble` wider than a `float` (where it is the same size as a `float`, it converts) or a `datetime64`, a masked or object array, a property name that isn't a str, or a record that contains itself. `to_json_data` raises `TypeError`, naming the value's path and type, and an array's dtype:
 
 ```
 TypeError: the value at /labels/0/score has type decimal.Decimal, which has no exact JSON form; a record must be JSON data (dict, list, str, int, float, bool or None)
@@ -143,7 +143,7 @@ checked.dropped  # (DroppedNumber(path, value, reason), ...)
 checked.converted  # (ConvertedNumber(path, before, after), ...)
 ```
 
-**Conversions keep the value exactly:** `check_numbers` makes every conversion `to_json_data` makes, so its record is plain JSON data. Then `-0.0` becomes `0.0`, a whole float in an `integer` field becomes an int, and, from schema version 0.9.0, an int `seed` becomes its string form. Each change is listed in `converted`. A float `seed` is not converted, and a fractional number in an `integer` field fails validation. A value with no exact JSON form raises `TypeError`, as in [`to_json_data`](#records-are-json-data).
+**Conversions keep the value exactly:** `check_numbers` makes every conversion `to_json_data` makes, so its record is plain JSON data. Then `-0.0` becomes `0.0`, a whole float in an `integer` field becomes an int, and, from schema version 0.9.0, an int `seed` becomes its string form. Each change is listed in `converted`, including an object whose property names it converts. A float `seed` is not converted, and a fractional number in an `integer` field fails validation. A value with no exact JSON form raises `TypeError`, as in [`to_json_data`](#records-are-json-data).
 
 **A bad number** is NaN, ±infinity, beyond the range above in any schema version, or outside its field's own bounds, such as a `score` of 1.5:
 

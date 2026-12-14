@@ -418,6 +418,7 @@ def test_subclass_in_a_list_or_key_is_converted_and_reported() -> None:
     assert {item.path for item in checked.converted} == {
         ("labels", 0, "label"),
         ("labels", 0, "score"),
+        ("labels", 0),
         ("vocabulary", 0),
     }
 
@@ -900,5 +901,7 @@ def test_numpy_object_arrays_are_refused() -> None:
     alone = np.empty(1, dtype=object)
     alone[0] = alone
     for array in (alone, np.array([0.5, 1], dtype=object), np.array(0.5, dtype=object)):
-        with pytest.raises(TypeError, match="at /attributes/k has type numpy.ndarray, which has no exact JSON form"):
+        with pytest.raises(
+            TypeError, match="at /attributes/k has type numpy.ndarray of dtype object, which has no exact JSON form"
+        ):
             check_numbers({"labels": [], "attributes": {"k": array}}, "classification")
