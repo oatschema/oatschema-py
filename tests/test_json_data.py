@@ -1129,3 +1129,166 @@ def test_an_enum_member_whose_value_leads_back_to_itself_is_refused(version: str
     for call in every_entry_point({"labels": [], "attributes": {"k": First.X}}, "classification", version):
         with pytest.raises(TypeError, match=message):
             call()
+
+
+class HidingDeep(dict[str, Any]):
+    def items(self) -> Any:
+        return [(key, value) for key, value in dict.items(self) if key != "deep"]
+
+    def values(self) -> Any:
+        return [value for _, value in self.items()]
+
+
+class FirstOnly(list[Any]):
+    def __iter__(self) -> Any:
+        return iter(list(list.__iter__(self))[:1])
+
+
+def _nested(leaf: Any, depth: int = 300) -> Any:
+    for _ in range(depth):
+        leaf = {"a": leaf}
+    return leaf
+
+
+def _hiding_and_plain(kind: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    if kind == "dict":
+        hiding = HidingDeep(ok="x", deep=_nested([1]))
+        return (
+            {"labels": [{"label": "cat", "score": 2}], "attributes": hiding},
+            {"labels": [{"label": "cat", "score": 2}], "attributes": dict(dict.items(hiding))},
+        )
+    labels = FirstOnly([{"label": "cat"}, {"label": "dog", "attributes": _nested(1.5)}])
+    return (
+        {"labels": labels, "vocabulary": ["a", "a"]},
+        {"labels": list(list.__iter__(labels)), "vocabulary": ["a", "a"]},
+    )
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("kind", ["dict", "list"])
+def test_a_deep_record_reads_what_a_subclass_holds_not_what_its_methods_say(kind: str, version: str) -> None:
+    record, reference = _hiding_and_plain(kind)
+    assert is_valid(record, "classification", version) is is_valid(reference, "classification", version) is False
+    found = [(error.path, error.keyword) for error in iter_errors(record, "classification", version)]
+    expected = [(error.path, error.keyword) for error in iter_errors(reference, "classification", version)]
+    assert found == expected and len(found) >= 2
+    with pytest.raises(ValidationError) as caught:
+        validate(record, "classification", version)
+    with pytest.raises(ValidationError) as wanted:
+        validate(reference, "classification", version)
+    assert caught.value.path == wanted.value.path
+
+
+class ListMiddle(list[Any], Enum):  # type: ignore[misc]
+    X = ("q",)
+
+    def __init__(self, *args: Any) -> None:
+        self._value_ = cast(Any, "a")
+
+
+class DictMiddle(dict[str, Any], Enum):  # type: ignore[misc]
+    X = {"q": 1}
+
+    def __init__(self, *args: Any) -> None:
+        self._value_ = cast(Any, "a")
+
+
+def _chained(middle: Enum) -> Any:
+    def keep(self: Any, *args: Any) -> None:
+        self._value_ = middle
+
+    return cast(Any, Enum)("Outer", {"__init__": keep, "A": "a"}, type=str).A
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("middle", [ListMiddle.X, DictMiddle.X], ids=["list", "dict"])
+def test_an_enum_chain_through_a_container_member_is_refused_everywhere(middle: Enum, version: str) -> None:
+    member = _chained(middle)
+    message = "an enum member whose value is an enum member built on a dict or list, so it has no single JSON form"
+    for record in ({"labels": [], "attributes": {"k": member}}, {"labels": [], "attributes": {member: 1}}):
+        with pytest.raises(TypeError, match=message):
+            to_json_data(record)
+        for call in every_entry_point(record, "classification", version):
+            with pytest.raises(TypeError, match=message):
+                call()
+
+
+class Plain(Enum):
+    X = "a"
+
+
+def _wrapped(value: Any, depth: int) -> Any:
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _keywords(record: Any, version: str) -> set[Any]:
+    return {error.keyword for error in iter_errors(record, "classification", version)}
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_a_deep_record_reads_a_chained_str_enum_key_as_a_shallow_one_does(version: str) -> None:
+    def keep(self: Any, *args: Any) -> None:
+        self._value_ = Plain.X
+
+    key = cast(Any, Enum)("Chained", {"__init__": keep, "A": "a"}, type=str).A
+    assert to_json_data({key: 1}) == {"a": 1}
+    for depth in (5, 300):
+        record = {"labels": [], "vocabulary": [_wrapped({key: 1}, depth), _wrapped({"a": 1}, depth)]}
+        assert "uniqueItems" in _keywords(record, version), depth
+
+
+class LyingList(list[Any]):
+    def __iter__(self) -> Any:
+        return iter([1])
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, index: Any) -> Any:
+        return 1
+
+
+class LyingDict(dict[str, Any]):
+    def __iter__(self) -> Any:
+        return iter([key for key in dict.__iter__(self) if key != "hidden"])
+
+    def keys(self) -> Any:
+        return list(iter(self))
+
+    def items(self) -> Any:
+        return [(key, dict.__getitem__(self, key)) for key in self]
+
+    def values(self) -> Any:
+        return [value for _, value in self.items()]
+
+
+def _raw_copy(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _raw_copy(item) for key, item in dict.items(value)}
+    if isinstance(value, list):
+        return [_raw_copy(item) for item in list.__iter__(value)]
+    return value
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("depth", [62, 63, 64, 65, 120])
+def test_a_deep_record_compares_what_subclasses_hold(depth: int, version: str) -> None:
+    lying = _wrapped(LyingList([1, 2]), depth)
+    plain = _wrapped([1], depth)
+    record = {"labels": [], "vocabulary": [lying, plain, _wrapped(0, 300)]}
+    reference = _raw_copy(record)
+    assert _keywords(record, version) == _keywords(reference, version)
+    assert "uniqueItems" not in _keywords(record, version)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize("depth", [10, 63])
+def test_a_deep_record_keeps_a_key_a_dict_subclass_hides(depth: int, version: str) -> None:
+    hiding = LyingDict(shown=1, hidden=2, deep=_wrapped(0, 300))
+    other = {"shown": 1, "deep": _wrapped(0, 300)}
+    record = {"labels": [], "vocabulary": [_wrapped(hiding, depth), _wrapped(other, depth)]}
+    reference = _raw_copy(record)
+    assert _keywords(record, version) == _keywords(reference, version)
+    assert "uniqueItems" not in _keywords(record, version)

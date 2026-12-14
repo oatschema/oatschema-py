@@ -97,6 +97,10 @@ def _enum_value(value: Enum) -> Any:
     inner: Any = value
     seen = set()
     while isinstance(inner, Enum):
+        if inner is not value and issubclass(type(inner), (dict, list)):
+            raise NoJSONForm(
+                "an enum member whose value is an enum member built on a dict or list, so it has no single JSON form"
+            )
         seen.add(id(inner))
         inner = inner.value
         if id(inner) in seen:

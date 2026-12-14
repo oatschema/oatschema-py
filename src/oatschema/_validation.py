@@ -246,8 +246,14 @@ def _key(key: Any) -> str:
     if type(key) is str:
         return key
     if isinstance(key, Enum) and isinstance(key, str):
-        return str(key.value)
+        return str.__str__(key)
     raise TypeError(f"{_NOT_JSON}: a property name is not a str")
+
+
+def _raw_items(value: list[Any] | tuple[Any, ...]) -> list[Any] | tuple[Any, ...]:
+    if type(value) is list or type(value) is tuple:
+        return value
+    return list(list.__iter__(value) if isinstance(value, list) else tuple.__iter__(value))
 
 
 def _container_digest(value: Any, digests: dict[int, bytes]) -> bytes:
@@ -256,14 +262,14 @@ def _container_digest(value: Any, digests: dict[int, bytes]) -> bytes:
         return digests[id(item)] if _is_container(item) else _scalar_digest(item)
 
     if isinstance(value, dict):
-        entries = sorted((_key(key), item) for key, item in value.items())
+        entries = sorted((_key(key), item) for key, item in dict.items(value))
         digest = hashlib.sha256(b"{")
         for key, item in entries:
             encoded = key.encode("utf-8", "surrogatepass")
             digest.update(len(encoded).to_bytes(8, "big") + encoded + child(item))
     else:
         digest = hashlib.sha256(b"[")
-        for item in value:
+        for item in _raw_items(value):
             digest.update(child(item))
     return digest.digest()
 
@@ -286,7 +292,7 @@ def _stand_in(value: Any) -> str:
                 raise TypeError(f"{_NOT_JSON}: it contains itself")
             open_containers.add(ident)
             stack.append((node, True))
-            children = node.values() if isinstance(node, dict) else node
+            children = dict.values(node) if isinstance(node, dict) else _raw_items(node)
             stack.extend((item, False) for item in map(_resolved, children) if _is_container(item))
     return _MASK + digests[id(value)].hex()
 
@@ -306,16 +312,21 @@ def stand_in_deep_values(value: Any, *, depth: int = 0) -> Any:
     resolved = _resolved(value)
     if isinstance(resolved, dict):
         changed = {}
-        for key, item in resolved.items():
+        for key, item in dict.items(resolved):
             new = stand_in_deep_values(item, depth=depth + 1)
             if new is not item:
                 changed[key] = new
-        return {**resolved, **changed} if changed else resolved
-    if isinstance(resolved, list) or type(resolved) is tuple:
-        if depth + 1 < STAND_IN_DEPTH and _SCALAR_TYPES.issuperset(map(type, resolved)):
+        if not changed:
             return resolved
-        items = [stand_in_deep_values(item, depth=depth + 1) for item in resolved]
-        if all(new is old for new, old in zip(items, resolved, strict=True)):
+        copied = dict(dict.items(resolved))
+        copied.update(changed)
+        return copied
+    if isinstance(resolved, list) or type(resolved) is tuple:
+        raw = _raw_items(resolved)
+        if depth + 1 < STAND_IN_DEPTH and _SCALAR_TYPES.issuperset(map(type, raw)):
+            return resolved
+        items = [stand_in_deep_values(item, depth=depth + 1) for item in raw]
+        if all(new is old for new, old in zip(items, raw, strict=True)):
             return resolved
         return tuple(items) if type(resolved) is tuple else items
     return value
