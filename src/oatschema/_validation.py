@@ -182,11 +182,12 @@ _NOT_JSON = "the record must be JSON data (dict, list, str, int, float, bool or 
 
 
 def _resolved(value: Any) -> Any:
+    seen = set()
     while isinstance(value, Enum):
-        inner = value.value
-        if inner is value:
+        seen.add(id(value))
+        value = value.value
+        if id(value) in seen:
             raise TypeError(f"{_NOT_JSON}: an Enum value resolves to itself")
-        value = inner
     return value
 
 
@@ -405,7 +406,8 @@ class _Admitted:
 
 def _not_json(error: ValueError) -> TypeError:
     return TypeError(
-        f"the record must be JSON data (dict, list, str, int, float, bool or None): {shorten(str(error), 200)}"
+        "the record must be JSON data (dict, list, str, int, float, bool or None); "
+        "convert it with oatschema.to_json_data(record), which names any value that isn't"
     )
 
 

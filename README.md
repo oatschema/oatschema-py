@@ -65,7 +65,7 @@ oatschema.to_json_data(record)  # {"labels": [{"label": "cat", "score": 0.100000
 ```
 
 - numpy bool, integer and floating scalars and arrays become `bool`, `int`, `float` and lists, and numpy `str_` values and str arrays (dtype `U`, or `StringDType`) become `str`. A float32 becomes the float with the same value: `0.10000000149011612`, not `0.1`, which is a different number.
-- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value only if that value is the member's own `str`, `int` or `float`, so that it has one JSON form; one whose value differs, such as a `str` member whose value is an int or another str, is refused. A `bool` stays a `bool`.
+- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value only if its base type is exactly `str`, `int` or `float` and its value is the member's own plain value, so that it has one JSON form. Any other enum member is refused: one whose value differs, such as a `str` member whose value is an int or another str, and one built on another type, such as a numpy scalar type or your own subclass of `str`. A `bool` stays a `bool`.
 - Tuples, and subclasses of `dict` and `list`, become dicts and lists. Each keeps its own order, the one `json.dumps` uses. Property names that subclass `str`, such as numpy `str_`, become `str`.
 
 Nothing else changes type, and nothing is rounded. **A value with no exact JSON form is refused, never coerced:** a `Decimal`, `datetime`, `date`, `UUID`, `bytes`, `set` or complex number, a numpy `longdouble` wider than a `float` (where it is the same size as a `float`, it converts) or a `datetime64`, a masked or object array, a property name that isn't a str, or a record that contains itself. `to_json_data` raises `TypeError`, naming the value's path and type, and an array's dtype:
@@ -78,7 +78,7 @@ TypeError: the value at /labels/0/score has type decimal.Decimal, which has no e
 
 **Every entry point agrees on what JSON data is,** wherever a value is in the record:
 
-- `validate`, `is_valid`, `iter_errors` and `check_numbers` accept the JSON types. As before, the first three also read a tuple as an array, a subclass of `dict` or `list` as an object or array, and an enum member that is also a `str`, `int` or `float` as its value;
+- `validate`, `is_valid`, `iter_errors` and `check_numbers` accept the JSON types. As before, the first three also read a tuple as an array, a subclass of `dict` or `list` as an object or array, and an enum member that `to_json_data` would convert as its value;
 - for any other value with an exact JSON form, such as a numpy float32, `validate`, `is_valid` and `iter_errors` raise `TypeError`, telling you to call `to_json_data` first. `check_numbers` converts it, as `to_json_data` does;
 - all four raise `TypeError` for a value with no exact JSON form, as `to_json_data` does.
 

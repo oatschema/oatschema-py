@@ -27,7 +27,11 @@ def format_path(path: tuple[str | int, ...]) -> str:
 
 def type_name(value: Any) -> str:
     """Return the qualified name of ``value``'s type, such as ``numpy.float32``."""
-    kind = type(value)
+    return qualified_name(type(value))
+
+
+def qualified_name(kind: type) -> str:
+    """Return the qualified name of ``kind``, such as ``numpy.float32``."""
     module = getattr(kind, "__module__", "builtins")
     name = kind.__qualname__ if module == "builtins" else f"{module}.{kind.__qualname__}"
     return shorten(name, _PATH_PART_LIMIT)
@@ -85,25 +89,29 @@ def duplicate_keys(path: tuple[str | int, ...], value: Any) -> TypeError:
 
 
 def _enum_value(value: Enum) -> Any:
+    member_type = getattr(type(value), "_member_type_", object)
+    if member_type is object:
+        raise NoJSONForm
+    if member_type not in _ENUM_VALUES:
+        raise NoJSONForm(f"an enum member whose base type {qualified_name(member_type)} isn't str, int or float")
     inner: Any = value
+    seen = set()
     while isinstance(inner, Enum):
-        following = inner.value
-        if following is inner:
-            raise NoJSONForm
-        inner = following
-    base = next((kind for kind in _ENUM_VALUES if isinstance(value, kind)), None)
-    if base is not None and type(inner) is base:
+        seen.add(id(inner))
+        inner = inner.value
+        if id(inner) in seen:
+            raise NoJSONForm("an enum member whose value leads back to itself, so it has no JSON form")
+    base = member_type
+    if type(inner) is base:
         if _same_plain(base, inner, value):
             return inner
         raise NoJSONForm(
             f"an enum member whose value differs from the {base.__name__} it is, so it has no single JSON form"
         )
-    if base is not None:
-        raise NoJSONForm(
-            f"an enum member that is a {base.__name__} but whose value is of type {type(inner).__name__}, "
-            "so it has no single JSON form"
-        )
-    raise NoJSONForm
+    raise NoJSONForm(
+        f"an enum member that is a {base.__name__} but whose value is of type {type(inner).__name__}, "
+        "so it has no single JSON form"
+    )
 
 
 def _same_plain(base: type, value: Any, member: Any) -> bool:
@@ -142,11 +150,11 @@ def _numpy_converter(kind: type, numpy: Any) -> Callable[[Any], Any]:
 
 
 def _converter(kind: type) -> Callable[[Any], Any]:
+    if issubclass(kind, Enum):
+        return _enum_value
     numpy = sys.modules.get("numpy")
     if numpy is not None and issubclass(kind, (numpy.generic, numpy.ndarray)):
         return _numpy_converter(kind, numpy)
-    if issubclass(kind, Enum):
-        return _enum_value if issubclass(kind, _ENUM_VALUES) else _refuse
     if issubclass(kind, str):
         return str.__str__
     if issubclass(kind, int):
@@ -180,13 +188,13 @@ def convert_value(value: Any) -> Any:
 def accepted_value(value: Any) -> Any:
     """Return what the validators read for a value that is not a dict, list or tuple.
 
-    That is the value itself if it is a JSON scalar, or an enum member that is also a str, int or float.
+    That is the value itself if it is a JSON scalar, or an enum member that ``to_json_data`` converts.
     Raises ``NotJSONType`` if it has an exact JSON form that ``to_json_data`` would give it,
     and ``NoJSONForm`` if it has none.
     """
     if type(value) in _SCALARS:
         return value
-    if isinstance(value, tuple):
+    if not isinstance(value, Enum) and isinstance(value, tuple):
         raise NotJSONType
     converted = convert_value(value)
     if isinstance(value, Enum):
@@ -198,12 +206,12 @@ def convert_key(key: Any) -> str:
     """Return the plain str form of a property name. Raises ``NoJSONForm`` if it is not a str."""
     if type(key) is str:
         return key
+    if isinstance(key, Enum):
+        value = _enum_value(key)
+        if type(value) is str:
+            return value
+        raise NoJSONForm
     if isinstance(key, str):
-        if isinstance(key, Enum):
-            value = _enum_value(key)
-            if type(value) is str:
-                return value
-            raise NoJSONForm
         return str.__str__(key)
     raise NoJSONForm
 
@@ -225,11 +233,11 @@ def mapping_items(value: dict[Any, Any]) -> Any:
 
 
 def _is_container(value: Any) -> bool:
-    return isinstance(value, (dict, list, tuple))
+    return not isinstance(value, Enum) and isinstance(value, (dict, list, tuple))
 
 
 def _is_accepted_container(value: Any) -> bool:
-    return isinstance(value, (dict, list)) or type(value) is tuple
+    return type(value) is tuple or (not isinstance(value, Enum) and isinstance(value, (dict, list)))
 
 
 class _Frame:
@@ -344,7 +352,8 @@ def to_json_data(record: Any) -> Any:
     - numpy ``str_``, to ``str``;
     - numpy bool, integer, floating and str arrays (dtype ``U``, and ``StringDType``), to lists;
     - subclasses of ``str``, ``int`` and ``float``, such as ``IntEnum`` and ``StrEnum`` members, to their plain value
-      (an enum member becomes its value, which must be the member's own plain value);
+      (an enum member only if its base type is exactly ``str``, ``int`` or ``float`` and its value is its own
+      plain value);
     - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists, keeping each one's own order,
       as ``json.dumps`` reads it;
     - property names whose type is a subclass of ``str``, such as numpy ``str_``, to ``str``.
@@ -355,7 +364,7 @@ def to_json_data(record: Any) -> Any:
     Raises:
         TypeError: a value or property name has no exact JSON form, such as a ``Decimal``, a ``datetime``,
             a ``set``, ``bytes``, a numpy ``longdouble`` wider than a ``float``, a ``datetime64``, a masked or
-            object array, an enum member whose value isn't its own plain value, an int property name, or a value
+            object array, an enum member that isn't converted as above, an int property name, or a value
             that contains itself. The message gives its path and type.
     """
     return _walk(record, convert_value, convert_key, strict=False)

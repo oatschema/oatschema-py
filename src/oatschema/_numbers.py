@@ -9,6 +9,7 @@ from functools import lru_cache
 from itertools import chain
 from operator import itemgetter
 from collections.abc import Iterator
+from enum import Enum
 from typing import Any, Literal, NamedTuple
 
 from oatschema._json import (
@@ -545,7 +546,7 @@ def _within_bounds(value: int | float, schema: dict[str, Any]) -> bool:
 
 
 def _plain(value: Any, path: _Location) -> Any:
-    if isinstance(value, (dict, list, tuple)):
+    if not isinstance(value, Enum) and isinstance(value, (dict, list, tuple)):
         return value
     try:
         return convert_value(value)

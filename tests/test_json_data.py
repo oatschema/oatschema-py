@@ -1033,3 +1033,99 @@ def test_an_enum_member_whose_value_is_a_bool_gives_its_true_reason(version: str
     for call in every_entry_point({"labels": [], "attributes": {"k": member}}, "classification", version):
         with pytest.raises(TypeError, match=message):
             call()
+
+
+class Label(Text, Enum):
+    CAT = "cat"
+
+
+def _base_type_cases() -> list[Any]:
+    cases: list[Any] = [pytest.param(Label.CAT, f"{Text.__module__}.Text", id="str-subclass")]
+    if np is not None:
+        for kind, value in ((np.float64, 0.5), (np.int64, 1), (np.str_, "label")):
+            member = cast(Any, Enum)("On" + kind.__name__, {"M": value}, type=kind).M
+            cases.append(pytest.param(member, f"numpy.{kind.__name__}", id=kind.__name__))
+        member = _member(np.float64, 1.5, 0.5)
+        cases.append(pytest.param(member, "numpy.float64", id="float64-differs"))
+    return cases
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(("member", "base"), _base_type_cases())
+def test_an_enum_member_whose_base_is_not_exactly_str_int_or_float_is_refused_everywhere(
+    member: Enum, base: str, version: str
+) -> None:
+    reason = rf"has type {re.escape(type_name(member))}, an enum member whose base type {re.escape(base)} isn't str, int or float"
+    with pytest.raises(TypeError, match="^the value at /k " + reason):
+        to_json_data({"k": member})
+    for call in every_entry_point({"labels": [{"label": "cat", "score": member}]}, "classification", version):
+        with pytest.raises(TypeError, match="^the value at /labels/0/score " + reason):
+            call()
+    for call in (
+        lambda: to_json_data({member: "x"}),
+        *every_entry_point({"labels": [{member: "x"}]}, "classification", version),
+    ):
+        with pytest.raises(TypeError, match=r"^a property name in the object at /(labels/0)? " + reason):
+            call()
+
+
+def test_the_last_resort_message_never_quotes_jsonschema_rs() -> None:
+    from oatschema._validation import _not_json
+
+    message = str(_not_json(ValueError("Unsupported type: 'float64'")))
+    assert "Unsupported" not in message and "float64" not in message
+    assert "oatschema.to_json_data(record)" in message
+
+
+class Labels(list[Any], Enum):  # type: ignore[misc]
+    ONE = [{"label": "cat"}]
+
+
+class OneLabel(dict[str, Any], Enum):  # type: ignore[misc]
+    CAT = {"label": "cat"}
+
+
+class Words2(tuple[str, ...], Enum):
+    PAIR = ("x", "y")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    ("record", "path", "member", "base"),
+    [
+        ({"labels": Labels.ONE}, "labels", Labels.ONE, "list"),
+        ({"labels": [OneLabel.CAT]}, "labels/0", OneLabel.CAT, "dict"),
+        ({"labels": [], "vocabulary": Words2.PAIR}, "vocabulary", Words2.PAIR, "tuple"),
+    ],
+)
+def test_an_enum_member_built_on_a_container_is_refused_everywhere(
+    record: Any, path: str, member: Enum, base: str, version: str
+) -> None:
+    message = (
+        rf"^the value at /{path} has type {re.escape(type_name(member))}, "
+        rf"an enum member whose base type {base} isn't str, int or float"
+    )
+    with pytest.raises(TypeError, match=message):
+        to_json_data(record)
+    for call in every_entry_point(record, "classification", version):
+        with pytest.raises(TypeError, match=message):
+            call()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_an_enum_member_whose_value_leads_back_to_itself_is_refused(version: str) -> None:
+    class First(str, Enum):
+        X = "a"
+
+    class Second(str, Enum):
+        Y = "b"
+
+    First.X._value_ = Second.Y
+    Second.Y._value_ = First.X
+    message = "an enum member whose value leads back to itself, so it has no JSON form"
+    for record, path in (({"k": First.X}, "k"), ({"labels": [], "attributes": {"k": First.X}}, "attributes/k")):
+        with pytest.raises(TypeError, match=f"^the value at /{path} .*{message}"):
+            to_json_data(record)
+    for call in every_entry_point({"labels": [], "attributes": {"k": First.X}}, "classification", version):
+        with pytest.raises(TypeError, match=message):
+            call()
