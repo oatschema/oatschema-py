@@ -53,6 +53,35 @@ Requires Python 3.11 or later. `pip install oatschema` installs the schemas alon
 
 Browse every schema, its fields and the changelog at [oatschema.org](https://oatschema.org).
 
+## Records are JSON data
+
+An OATS record is a JSON value, and each OATS library takes its own language's JSON types. In Python, these are `dict`, `list`, `str`, `int`, `float`, `bool` and `None`, as `json.loads` returns them. `to_json_data` turns a record built from other values into one, and keeps every value exactly:
+
+```python
+import numpy as np
+
+record = {"labels": [{"label": np.str_("cat"), "score": np.float32(0.1)}]}
+oatschema.to_json_data(record)  # {"labels": [{"label": "cat", "score": 0.10000000149011612}]}
+```
+
+- numpy bool, integer and floating scalars and arrays become `bool`, `int`, `float` and lists, and numpy `str_` values and str arrays (dtype `U`, or `StringDType`) become `str`. A float32 becomes the float with the same value: `0.10000000149011612`, not `0.1`, which is a different number.
+- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value only if its base type is exactly `str`, `int` or `float` and its value is the member's own plain value, so that it has one JSON form. If its value is another enum member, the chain is followed to the end, and the member converts when that end is its own plain value, as `json.dumps` writes it, unless a member in between is built on a `dict` or `list`, which jsonschema-rs would read as that container. Any other enum member is refused: one whose value differs, such as a `str` member whose value is an int or another str, and one built on another type, such as a numpy scalar type or your own subclass of `str`. A `bool` stays a `bool`.
+- Tuples, and subclasses of `dict` and `list`, become dicts and lists. Each keeps its own order, the one `json.dumps` uses. Property names that subclass `str`, such as numpy `str_`, become `str`.
+
+Nothing else changes type, and nothing is rounded. **A value with no exact JSON form is refused, never coerced:** a `Decimal`, `datetime`, `date`, `UUID`, `bytes`, `set` or complex number, a numpy `longdouble` wider than a `float` (where it is the same size as a `float`, it converts) or a `datetime64`, a masked or object array, a property name that isn't a str, or a record that contains itself. `to_json_data` raises `TypeError`, naming the value's path and type, and an array's dtype:
+
+```
+TypeError: the value at /labels/0/score has type decimal.Decimal, which has no exact JSON form; a record must be JSON data (dict, list, str, int, float, bool or None)
+```
+
+`to_json_data` returns a new record and never changes the one you pass. It needs neither numpy nor the `validate` extra. It doesn't check numbers: NaN and infinities are floats, so they stay as they are, for `check_numbers` to drop or reject.
+
+**Every entry point agrees on what JSON data is,** wherever a value is in the record:
+
+- `validate`, `is_valid`, `iter_errors` and `check_numbers` accept the JSON types. As before, the first three also read a tuple as an array, a subclass of `dict` or `list` as an object or array, and an enum member that `to_json_data` would convert as its value;
+- for any other value with an exact JSON form, such as a numpy float32, `validate`, `is_valid` and `iter_errors` raise `TypeError`, telling you to call `to_json_data` first. `check_numbers` converts it, as `to_json_data` does;
+- all four raise `TypeError` for a value with no exact JSON form, as `to_json_data` does.
+
 ## Validating records
 
 `validate` raises `oatschema.ValidationError`, `is_valid` returns a bool, and `iter_errors` returns every error. All three use a cached [jsonschema-rs](https://github.com/Stranger6667/jsonschema) validator that also checks formats such as `uri` and `date-time`. You never need jsonschema-rs's own API or types.
@@ -114,7 +143,7 @@ checked.dropped  # (DroppedNumber(path, value, reason), ...)
 checked.converted  # (ConvertedNumber(path, before, after), ...)
 ```
 
-**Conversions keep the value exactly:** numpy values and arrays become Python ones, `-0.0` becomes `0.0`, a whole float in an `integer` field becomes an int, and, from schema version 0.9.0, an int `seed` becomes its string form. A float `seed` is not converted, and a fractional number in an `integer` field fails validation. A value with no exact JSON form, such as a `Decimal`, a numpy `datetime64` or a `longdouble`, raises `TypeError`, even though `validate` accepts a `Decimal`. So does a value or property name whose type is a subclass of `str`, `int` or `float` but not an `Enum`, wherever it is in the record, unless `check_numbers` converts or drops that value.
+**Conversions keep the value exactly:** `check_numbers` makes every conversion `to_json_data` makes, so its record is plain JSON data. Then `-0.0` becomes `0.0`, a whole float in an `integer` field becomes an int, and, from schema version 0.9.0, an int `seed` becomes its string form. Each change is listed in `converted`, including an object whose property names it converts. A float `seed` is not converted, and a fractional number in an `integer` field fails validation. A value with no exact JSON form raises `TypeError`, as in [`to_json_data`](#records-are-json-data).
 
 **A bad number** is NaN, ±infinity, beyond the range above in any schema version, or outside its field's own bounds, such as a `score` of 1.5:
 
@@ -124,7 +153,7 @@ checked.converted  # (ConvertedNumber(path, before, after), ...)
 
 A rejected record raises `oatschema.ValidationError`. The result is always valid against the schema version you pass, and dropping one of a pair, such as `interval_lower` without `interval_upper`, can leave a valid record that says less, so read `dropped`.
 
-**Strings.** RFC 7493 forbids unpaired surrogates (`"\ud800"`), so `validate`, `is_valid`, `iter_errors` and `check_numbers` treat a string or property name containing one as invalid, in every schema version. This check is in this package, not the schemas, so other JSON Schema validators accept them.
+**Strings.** RFC 7493 forbids unpaired surrogates (`"\ud800"`), so `validate`, `is_valid`, `iter_errors` and `check_numbers` treat a string or property name containing one as invalid, in every schema version. This check is in this package, not the schemas, so other JSON Schema validators accept them. One limit: an unpaired surrogate more than 2,048 levels deep isn't reported. No bundled schema allows a record that deep, so such a record is still invalid, and `iter_errors` reports its other errors.
 
 ## API
 
@@ -141,13 +170,14 @@ A rejected record raises `oatschema.ValidationError`. The result is always valid
 | `iter_errors(record, name, version=None, *, check_formats=True)` | An iterator over every error, as `ValidationError`s. Needs `[validate]` |
 | `get_validator(name, version=None, *, check_formats=True)` | The cached `Validator`. Needs `[validate]` |
 | `Validator` | `validate(record)`, `is_valid(record)` and `iter_errors(record)`, plus read-only `schema_name`, `schema_version`, `schema` and `check_formats` |
+| `to_json_data(record)` | A new record of plain JSON data, with every value kept exactly. See [Records are JSON data](#records-are-json-data) |
 | `check_numbers(record, name, version=None, *, on_bad_number="drop", check_formats=True)` | A `CheckedRecord(record, dropped, converted)`. See [Checking numbers](#checking-numbers-before-you-write-a-record) |
 | `ValidationError` | A `ValueError` with `message`, `schema_name`, `schema_version`, `path`, `schema_path` and `keyword` |
 
 - `version` must be exact: `"0.9.0"`, never `"0.8"` or `"latest"`.
 - A name that exists in no bundled version raises `ValueError`. A version that isn't bundled, or that lacks the schema, raises `LookupError`.
 - `check_formats=False` turns off checking of `format` (`date-time`, `uri`). It is keyword-only, and must be `True` or `False`.
-- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't JSON data (a set, an arbitrary object, a dict with non-str keys). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A `Decimal` counts as a number, as jsonschema-rs reads it: `Decimal("0.1")` equals `0.1`, and `Decimal("1E+2")` equals `100`. `check_numbers` refuses it, as below. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get. A record that contains itself is not JSON data: `iter_errors` and `check_numbers` raise `TypeError`, `validate` raises it unless it finds another error first, and `is_valid` returns `False`.
+- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't [JSON data](#records-are-json-data). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get, except for the unpaired-surrogate limit under Strings. One limit: on Python 3.11 to 3.13, in a thread whose stack you made smaller than the default (with `threading.stack_size`), a record nested thousands of levels deep can crash the interpreter, as `json.dumps` can.
 - Without the `validate` extra, the validation functions raise `ImportError`, naming the extra to install.
 
 ## Versions

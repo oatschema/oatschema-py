@@ -93,10 +93,9 @@ def test_cyclic_record_is_not_json_data() -> None:
     cyclic: list[Any] = []
     cyclic.append(cyclic)
     record = {"labels": [], "attributes": {"k": cyclic}}
-    with pytest.raises(TypeError, match="JSON data"):
-        validate(record, "classification")
-    with pytest.raises(TypeError, match="JSON data"):
-        iter_errors(record, "classification")
+    for call in (validate, is_valid, iter_errors):
+        with pytest.raises(TypeError, match="at /attributes/k/0 has type list and contains itself"):
+            call(record, "classification")
 
 
 @pytest.mark.parametrize("depth", [10, 300])
@@ -194,10 +193,13 @@ def test_a_str_cannot_pass_for_a_stand_in() -> None:
     assert "uniqueItems" not in {error.keyword for error in iter_errors(record, "classification")}
 
 
-def test_is_valid_says_false_for_a_record_that_contains_itself() -> None:
+def test_a_record_that_contains_itself_is_refused_even_after_another_error() -> None:
     cyclic: list[Any] = []
     cyclic.append(cyclic)
-    assert is_valid({"labels": [], "attributes": {"k": cyclic}}, "classification") is False
+    record = {"labels": [{"label": "x" * 200}], "attributes": {"k": cyclic}}
+    for call in (validate, is_valid, iter_errors):
+        with pytest.raises(TypeError, match="contains itself"):
+            call(record, "classification")
 
 
 class _Text(str):
@@ -278,25 +280,16 @@ def test_deep_vocabulary_items_compare_as_shallow_ones_do(leaf: Any, twin: bool)
 @pytest.mark.parametrize(
     ("first", "second"),
     [
-        (Decimal("0.1"), 0.1),
-        (Decimal("1E+2"), 100),
-        (Decimal("0.10"), Decimal("0.1")),
-        (Decimal("-0"), 0),
         (-0.0, 0),
         (1e23, 10**23),
         (1e23, int(1e23)),
-        (1e23, Decimal("1E+23")),
-        (1e23, Decimal(1e23)),
-        (0.1, Decimal(0.1)),
         (1e16, 10**16),
         (2**64, float(2**64)),
         (2**100, 2**100),
         (2**100, 2**100 + 1),
-        (Decimal("0.1000000000000000000001"), Decimal("0.1")),
         (10**5000, 10**5000),
         (float("nan"), float("nan")),
         (True, 1),
-        (None, Decimal("NaN")),
         ("1", 1),
     ],
     ids=lambda value: _leaf_id(value),

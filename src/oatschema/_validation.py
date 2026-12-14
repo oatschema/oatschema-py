@@ -3,8 +3,8 @@
 
 import copyreg
 import hashlib
-import marshal
 import math
+import pickle
 import re
 import sys
 from collections.abc import Iterator
@@ -13,13 +13,13 @@ from functools import lru_cache
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+from oatschema._json import check_json_data, format_path, shorten
 from oatschema._schemas import SchemaName, check_arguments, get_schema, resolve
 
 if TYPE_CHECKING:
     import jsonschema_rs
 
 _MASK = "…"
-_PATH_PART_LIMIT = 100
 _MESSAGE_LIMIT = 1000
 _VALIDATOR_CALL = "{}(name, version=None, *, check_formats=True)"
 _RECORD_CALL = "{}(record, name, version=None, *, check_formats=True)"
@@ -31,10 +31,13 @@ _DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _ENCODED_SURROGATE = re.compile(rb"\xed[\xa0-\xbf][\x80-\xbf]")
 _SCALAR_TYPES = frozenset({float, int, bool, type(None)})
 _MAX_SCAN_DEPTH = 2048
+_PICKLE_DEPTH_FOLLOWS_RECURSION_LIMIT = sys.version_info < (3, 12)
+_PICKLE_SAFE_RECURSION_LIMIT = 5000
 _SURROGATE_MESSAGE = "… contains an unpaired surrogate, which RFC 7493 does not allow in JSON text"
 _TOO_DEEP = "Recursion limit reached"
 STAND_IN_DEPTH = 64
 _CONTAINERS = (dict, list, tuple)
+_READER = {"items": {"$ref": "#"}, "additionalProperties": {"$ref": "#"}}
 
 
 class ValidationError(ValueError):
@@ -74,16 +77,6 @@ class ValidationError(ValueError):
         return copyreg.__newobj__, (type(self), *self.args), vars(self)  # type: ignore[attr-defined]
 
 
-def shorten(text: str, limit: int) -> str:
-    return text if len(text) <= limit else f"{text[: limit - 1]}…"
-
-
-def format_path(path: tuple[str | int, ...]) -> str:
-    """Return ``path`` as short, printable text."""
-    location = shorten("/".join(shorten(str(part), _PATH_PART_LIMIT) for part in path), _MESSAGE_LIMIT)
-    return location.encode("utf-8", "backslashreplace").decode("utf-8")
-
-
 def _is_date_time(value: str) -> bool:
     match = _DATE_TIME.fullmatch(value)
     if match is None:
@@ -119,20 +112,69 @@ def _surrogates(record: Any) -> Iterator[tuple[str | int, ...]]:
             if not _well_formed(value):
                 yield path
         elif isinstance(value, dict):
-            for key, item in reversed(value.items()):
+            for key, item in reversed(dict.items(value)):
                 if isinstance(key, str) and not _well_formed(key):
                     yield (*path, key)
                 stack.append((item, (*path, key)))
-        elif isinstance(value, (list, tuple)) and not _SCALAR_TYPES.issuperset(map(type, value)):
-            stack.extend(((value[index], (*path, index)) for index in range(len(value) - 1, -1, -1)))
+        elif isinstance(value, (list, tuple)):
+            items = list(list.__iter__(value) if isinstance(value, list) else tuple.__iter__(value))
+            if not _SCALAR_TYPES.issuperset(map(type, items)):
+                stack.extend(((items[index], (*path, index)) for index in range(len(items) - 1, -1, -1)))
 
 
-def _surrogate_paths(record: Any) -> Iterator[tuple[str | int, ...]]:
+class _PlainPickler(pickle.Pickler):
+    def reducer_override(self, obj: Any) -> Any:
+        raise ValueError
+
+
+class _SurrogateScan:
+    __slots__ = ("found", "tail")
+
+    def __init__(self) -> None:
+        self.found = False
+        self.tail = b""
+
+    def write(self, data: Any) -> None:
+        if self.found:
+            return
+        if self.tail:
+            data = self.tail + data
+        self.found = _ENCODED_SURROGATE.search(data) is not None
+        self.tail = bytes(data[-2:])
+
+
+_PICKLERS: list[tuple[_SurrogateScan, _PlainPickler]] = []
+
+
+def _scanned(record: Any) -> bool | None:
+    """Pickle ``record``, keeping nothing, if it holds only exact built-in types and no cycle.
+
+    Returns whether the pickle may hold an unpaired surrogate, or ``None`` if ``record`` holds something else
+    (a subclass, an enum, a ``Decimal``, a cycle) or is too deep to pickle. Before Python 3.12, pickle nests as deep
+    as the recursion limit allows, so above a limit that every default thread stack can hold, it isn't tried.
+    """
+    if _PICKLE_DEPTH_FOLLOWS_RECURSION_LIMIT and sys.getrecursionlimit() > _PICKLE_SAFE_RECURSION_LIMIT:
+        return None
     try:
-        if _ENCODED_SURROGATE.search(marshal.dumps(record)) is None:
-            return iter(())
-    except ValueError:
-        pass
+        scan, pickler = _PICKLERS.pop()
+    except IndexError:
+        scan = _SurrogateScan()
+        pickler = _PlainPickler(scan, pickle.HIGHEST_PROTOCOL)
+        pickler.fast = True
+    else:
+        scan.found = False
+        scan.tail = b""
+    try:
+        pickler.dump(record)
+    except Exception:
+        return None
+    _PICKLERS.append((scan, pickler))
+    return scan.found
+
+
+def _surrogate_paths(record: Any, scanned: bool | None) -> Iterator[tuple[str | int, ...]]:
+    if scanned is False:
+        return iter(())
     return _surrogates(record)
 
 
@@ -140,11 +182,12 @@ _NOT_JSON = "the record must be JSON data (dict, list, str, int, float, bool or 
 
 
 def _resolved(value: Any) -> Any:
+    seen = set()
     while isinstance(value, Enum):
-        inner = value.value
-        if inner is value:
+        seen.add(id(value))
+        value = value.value
+        if id(value) in seen:
             raise TypeError(f"{_NOT_JSON}: an Enum value resolves to itself")
-        value = inner
     return value
 
 
@@ -182,12 +225,6 @@ def _number_text(value: Any) -> bytes | None:
         mantissa, _, power = repr(value).partition("e")
         whole, _, fraction = mantissa.partition(".")
         return _decimal_text(whole.startswith("-"), whole.lstrip("-") + fraction, int(power or 0) - len(fraction))
-    decimal = sys.modules.get("decimal")
-    if decimal is not None and kind is decimal.Decimal:
-        if not value.is_finite():
-            return None
-        sign, digits, exponent = value.as_tuple()
-        return _decimal_text(bool(sign), "".join(map(str, digits)), exponent)
     raise TypeError(_NOT_JSON)
 
 
@@ -209,8 +246,14 @@ def _key(key: Any) -> str:
     if type(key) is str:
         return key
     if isinstance(key, Enum) and isinstance(key, str):
-        return str(key.value)
+        return str.__str__(key)
     raise TypeError(f"{_NOT_JSON}: a property name is not a str")
+
+
+def _raw_items(value: list[Any] | tuple[Any, ...]) -> list[Any] | tuple[Any, ...]:
+    if type(value) is list or type(value) is tuple:
+        return value
+    return list(list.__iter__(value) if isinstance(value, list) else tuple.__iter__(value))
 
 
 def _container_digest(value: Any, digests: dict[int, bytes]) -> bytes:
@@ -219,14 +262,14 @@ def _container_digest(value: Any, digests: dict[int, bytes]) -> bytes:
         return digests[id(item)] if _is_container(item) else _scalar_digest(item)
 
     if isinstance(value, dict):
-        entries = sorted((_key(key), item) for key, item in value.items())
+        entries = sorted((_key(key), item) for key, item in dict.items(value))
         digest = hashlib.sha256(b"{")
         for key, item in entries:
             encoded = key.encode("utf-8", "surrogatepass")
             digest.update(len(encoded).to_bytes(8, "big") + encoded + child(item))
     else:
         digest = hashlib.sha256(b"[")
-        for item in value:
+        for item in _raw_items(value):
             digest.update(child(item))
     return digest.digest()
 
@@ -249,7 +292,7 @@ def _stand_in(value: Any) -> str:
                 raise TypeError(f"{_NOT_JSON}: it contains itself")
             open_containers.add(ident)
             stack.append((node, True))
-            children = node.values() if isinstance(node, dict) else node
+            children = dict.values(node) if isinstance(node, dict) else _raw_items(node)
             stack.extend((item, False) for item in map(_resolved, children) if _is_container(item))
     return _MASK + digests[id(value)].hex()
 
@@ -258,7 +301,7 @@ def stand_in_deep_values(value: Any, *, depth: int = 0) -> Any:
     """Return ``value`` with every value ``STAND_IN_DEPTH`` levels down replaced by a str.
 
     Two replaced values get the same str when jsonschema-rs finds them equal, and otherwise differ unless SHA-256
-    collides, so ``const``, ``enum`` and ``uniqueItems`` decide as they would on ``value``. Ints and ``Decimal`` compare
+    collides, so ``const``, ``enum`` and ``uniqueItems`` decide as they would on ``value``. Ints compare
     by exact value, and a float by its ``repr``, except that a whole float compares by its exact value where the
     installed jsonschema-rs does so (0.61 and later); NaN, infinities and ints too long for decimal text equal only the
     same object.
@@ -269,16 +312,21 @@ def stand_in_deep_values(value: Any, *, depth: int = 0) -> Any:
     resolved = _resolved(value)
     if isinstance(resolved, dict):
         changed = {}
-        for key, item in resolved.items():
+        for key, item in dict.items(resolved):
             new = stand_in_deep_values(item, depth=depth + 1)
             if new is not item:
                 changed[key] = new
-        return {**resolved, **changed} if changed else resolved
-    if isinstance(resolved, list) or type(resolved) is tuple:
-        if depth + 1 < STAND_IN_DEPTH and _SCALAR_TYPES.issuperset(map(type, resolved)):
+        if not changed:
             return resolved
-        items = [stand_in_deep_values(item, depth=depth + 1) for item in resolved]
-        if all(new is old for new, old in zip(items, resolved, strict=True)):
+        copied = dict(dict.items(resolved))
+        copied.update(changed)
+        return copied
+    if isinstance(resolved, list) or type(resolved) is tuple:
+        raw = _raw_items(resolved)
+        if depth + 1 < STAND_IN_DEPTH and _SCALAR_TYPES.issuperset(map(type, raw)):
+            return resolved
+        items = [stand_in_deep_values(item, depth=depth + 1) for item in raw]
+        if all(new is old for new, old in zip(items, raw, strict=True)):
             return resolved
         return tuple(items) if type(resolved) is tuple else items
     return value
@@ -322,12 +370,55 @@ def compile_schema(schema: dict[str, Any], *, check_formats: bool) -> "jsonschem
 
 def has_surrogate(record: Any) -> bool:
     """Return whether a string or property name in ``record`` holds an unpaired surrogate."""
-    return next(_surrogate_paths(record), None) is not None
+    return next(_surrogate_paths(record, _scanned(record)), None) is not None
+
+
+@lru_cache(maxsize=1)
+def _reader() -> Any:
+    return _jsonschema_rs().validator_for(_READER)
+
+
+def _reads_as_json(record: Any) -> bool:
+    try:
+        return bool(_reader().is_valid(record))
+    except ValueError:
+        return False
+
+
+class _Admitted:
+    __slots__ = ("record", "scanned", "walked")
+
+    def __init__(self, record: Any) -> None:
+        self.record = record
+        self.scanned = _scanned(record)
+        self.walked = self.scanned is None
+        if self.walked:
+            check_json_data(record)
+
+    @classmethod
+    def plain(cls, record: Any) -> "_Admitted":
+        """Admit ``record`` without checking it, for a record built of plain JSON data with no cycles."""
+        admitted = cls.__new__(cls)
+        admitted.record = record
+        admitted.scanned = _scanned(record)
+        admitted.walked = True
+        return admitted
+
+    def surrogates(self) -> Iterator[tuple[str | int, ...]]:
+        return _surrogate_paths(self.record, self.scanned)
+
+    def confirm(self) -> None:
+        if self.walked:
+            return
+        self.walked = True
+        if not _reads_as_json(self.record):
+            check_json_data(self.record)
 
 
 def _not_json(error: ValueError) -> TypeError:
     return TypeError(
-        f"the record must be JSON data (dict, list, str, int, float, bool or None): {shorten(str(error), 200)}"
+        "the record must be JSON data (dict, list, str, int, float, bool or None); "
+        "convert it with oatschema.to_json_data(record), which names any value that isn't"
     )
 
 
@@ -377,22 +468,26 @@ class Validator:
         """Return whether ``record`` conforms.
 
         A string or property name with an unpaired surrogate does not conform: RFC 7493 forbids them.
-        Raises ``TypeError`` if ``record`` is not JSON data, such as a set or a dict with non-str keys.
+        Raises ``TypeError`` if ``record`` is not JSON data, wherever the value is: see ``to_json_data``.
         """
-        if next(_surrogate_paths(record), None) is not None:
-            return False
-        verdict = self._verdict(record)
-        if isinstance(verdict, TypeError):
-            raise verdict
-        return verdict
+        return self._admitted_is_valid(_Admitted(record))
 
-    def _verdict(self, record: Any, *, stood_in: bool = False) -> bool | TypeError:
+    def _admitted_is_valid(self, admitted: _Admitted) -> bool:
+        if next(admitted.surrogates(), None) is None and self._verdict(admitted):
+            return True
+        admitted.confirm()
+        return False
+
+    def _verdict(self, admitted: _Admitted, *, stood_in: bool = False) -> bool:
+        record = admitted.record if not stood_in else stand_in_deep_values(admitted.record)
         try:
             return bool(self._validator.is_valid(record))
         except ValueError as error:
             if stood_in or str(error) != _TOO_DEEP:
-                return _not_json(error)
-        return self._verdict(stand_in_deep_values(record), stood_in=True)
+                admitted.confirm()
+                raise _not_json(error) from None
+        admitted.confirm()
+        return self._verdict(admitted, stood_in=True)
 
     def validate(self, record: Any) -> None:
         """Raise ``ValidationError`` for an error in ``record``, if there is one.
@@ -400,24 +495,29 @@ class Validator:
         It stops at the first error jsonschema-rs finds, which is not always the first ``iter_errors`` yields.
         Raises ``TypeError`` if ``record`` is not JSON data, as ``is_valid`` does.
         """
-        path = next(_surrogate_paths(record), None)
-        if path is not None:
-            raise self._surrogate_error(path)
-        failure = self._failure(record)
+        self._admitted_validate(_Admitted(record))
+
+    def _admitted_validate(self, admitted: _Admitted) -> None:
+        path = next(admitted.surrogates(), None)
+        failure = self._surrogate_error(path) if path is not None else self._failure(admitted)
         if failure is not None:
+            admitted.confirm()
             raise failure
 
-    def _failure(self, record: Any, *, stood_in: bool = False) -> Exception | None:
+    def _failure(self, admitted: _Admitted, *, stood_in: bool = False) -> ValidationError | None:
+        record = admitted.record if not stood_in else stand_in_deep_values(admitted.record)
         try:
             self._validator.validate(record)
         except self._error_type as error:
             return self._convert(error)
         except ValueError as error:
             if stood_in or str(error) != _TOO_DEEP:
-                return _not_json(error)
+                admitted.confirm()
+                raise _not_json(error) from None
         else:
             return None
-        return self._failure(stand_in_deep_values(record), stood_in=True)
+        admitted.confirm()
+        return self._failure(admitted, stood_in=True)
 
     def iter_errors(self, record: Any) -> Iterator[ValidationError]:
         """Return an iterator over every error in ``record``, as ``ValidationError``s.
@@ -426,23 +526,34 @@ class Validator:
         The order is jsonschema-rs's: the same record gives the same order with the same jsonschema-rs version,
         but it may change between jsonschema-rs versions. Raises ``TypeError`` if ``record`` is not JSON data,
         as ``is_valid`` does. A record with an unpaired surrogate reports only those: the rest can't be checked.
+        An unpaired surrogate more than 2,048 levels deep isn't reported. No bundled schema allows a record that deep,
+        so such a record is still invalid, and its other errors are reported.
         """
-        paths = _surrogate_paths(record)
+        return self._admitted_iter_errors(_Admitted(record))
+
+    def _admitted_iter_errors(self, admitted: _Admitted) -> Iterator[ValidationError]:
+        paths = admitted.surrogates()
         first = next(paths, None)
         if first is not None:
+            admitted.confirm()
             return map(self._surrogate_error, chain((first,), paths))
-        errors = self._errors(record)
-        if isinstance(errors, TypeError):
-            raise errors
-        return map(self._convert, errors)
+        errors = self._errors(admitted)
+        first_error = next(errors, None)
+        if first_error is None:
+            return iter(())
+        admitted.confirm()
+        return map(self._convert, chain((first_error,), errors))
 
-    def _errors(self, record: Any, *, stood_in: bool = False) -> Iterator[Any] | TypeError:
+    def _errors(self, admitted: _Admitted, *, stood_in: bool = False) -> Iterator[Any]:
+        record = admitted.record if not stood_in else stand_in_deep_values(admitted.record)
         try:
-            return self._validator.iter_errors(record)
+            return iter(self._validator.iter_errors(record))
         except ValueError as error:
             if stood_in or str(error) != _TOO_DEEP:
-                return _not_json(error)
-        return self._errors(stand_in_deep_values(record), stood_in=True)
+                admitted.confirm()
+                raise _not_json(error) from None
+        admitted.confirm()
+        return self._errors(admitted, stood_in=True)
 
     def _surrogate_error(self, path: tuple[str | int, ...]) -> ValidationError:
         return ValidationError(_SURROGATE_MESSAGE, schema_name=self._name, schema_version=self._version, path=path)
@@ -495,6 +606,8 @@ def validate(record: Any, name: SchemaName, version: str | None = None, *, check
     Raises:
         ValidationError: ``record`` does not conform. Other errors are as for ``get_validator``,
             and a ``TypeError`` for a str record with a non-str ``name`` says the arguments are swapped.
+        TypeError: ``record`` is not JSON data, wherever the value is. The message gives the value's path and type,
+            and names ``to_json_data`` if the value has an exact JSON form, such as a numpy float32.
     """
     _check_record_call("validate", record, name, version, check_formats)
     lookup(name, version, check_formats).validate(record)
