@@ -526,6 +526,8 @@ class Validator:
         The order is jsonschema-rs's: the same record gives the same order with the same jsonschema-rs version,
         but it may change between jsonschema-rs versions. Raises ``TypeError`` if ``record`` is not JSON data,
         as ``is_valid`` does. A record with an unpaired surrogate reports only those: the rest can't be checked.
+        An unpaired surrogate more than 2,048 levels deep isn't reported. No bundled schema allows a record that deep,
+        so such a record is still invalid, and its other errors are reported.
         """
         return self._admitted_iter_errors(_Admitted(record))
 

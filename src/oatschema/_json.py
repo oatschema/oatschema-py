@@ -357,7 +357,8 @@ def to_json_data(record: Any) -> Any:
     - numpy bool, integer, floating and str arrays (dtype ``U``, and ``StringDType``), to lists;
     - subclasses of ``str``, ``int`` and ``float``, such as ``IntEnum`` and ``StrEnum`` members, to their plain value
       (an enum member only if its base type is exactly ``str``, ``int`` or ``float`` and its value is its own
-      plain value);
+      plain value; if its value is another enum member, the end of that chain is compared instead, unless a member
+      on the way is built on a ``dict`` or ``list``);
     - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists, keeping each one's own order,
       as ``json.dumps`` reads it;
     - property names whose type is a subclass of ``str``, such as numpy ``str_``, to ``str``.

@@ -153,7 +153,7 @@ checked.converted  # (ConvertedNumber(path, before, after), ...)
 
 A rejected record raises `oatschema.ValidationError`. The result is always valid against the schema version you pass, and dropping one of a pair, such as `interval_lower` without `interval_upper`, can leave a valid record that says less, so read `dropped`.
 
-**Strings.** RFC 7493 forbids unpaired surrogates (`"\ud800"`), so `validate`, `is_valid`, `iter_errors` and `check_numbers` treat a string or property name containing one as invalid, in every schema version. This check is in this package, not the schemas, so other JSON Schema validators accept them.
+**Strings.** RFC 7493 forbids unpaired surrogates (`"\ud800"`), so `validate`, `is_valid`, `iter_errors` and `check_numbers` treat a string or property name containing one as invalid, in every schema version. This check is in this package, not the schemas, so other JSON Schema validators accept them. One limit: an unpaired surrogate more than 2,048 levels deep isn't reported. No bundled schema allows a record that deep, so such a record is still invalid, and `iter_errors` reports its other errors.
 
 ## API
 
@@ -177,7 +177,7 @@ A rejected record raises `oatschema.ValidationError`. The result is always valid
 - `version` must be exact: `"0.9.0"`, never `"0.8"` or `"latest"`.
 - A name that exists in no bundled version raises `ValueError`. A version that isn't bundled, or that lacks the schema, raises `LookupError`.
 - `check_formats=False` turns off checking of `format` (`date-time`, `uri`). It is keyword-only, and must be `True` or `False`.
-- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't [JSON data](#records-are-json-data). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get. One limit: on Python 3.11 to 3.13, in a thread whose stack you made smaller than the default (with `threading.stack_size`), a record nested thousands of levels deep can crash the interpreter, as `json.dumps` can.
+- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't [JSON data](#records-are-json-data). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get, except for the unpaired-surrogate limit under Strings. One limit: on Python 3.11 to 3.13, in a thread whose stack you made smaller than the default (with `threading.stack_size`), a record nested thousands of levels deep can crash the interpreter, as `json.dumps` can.
 - Without the `validate` extra, the validation functions raise `ImportError`, naming the extra to install.
 
 ## Versions

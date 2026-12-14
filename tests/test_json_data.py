@@ -1292,3 +1292,29 @@ def test_a_deep_record_keeps_a_key_a_dict_subclass_hides(depth: int, version: st
     reference = _raw_copy(record)
     assert _keywords(record, version) == _keywords(reference, version)
     assert "uniqueItems" not in _keywords(record, version)
+
+
+class HidesValues(dict[str, Any]):
+    def values(self) -> Any:
+        return [value for key, value in dict.items(self) if key != "hidden"]
+
+    def __iter__(self) -> Any:
+        return iter([key for key in dict.__iter__(self) if key != "hidden"])
+
+
+class IteratesNothing(list[Any]):
+    def __iter__(self) -> Any:
+        return iter([])
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(
+    "inner", [HidesValues(shown=1, hidden=[[1]]), IteratesNothing([[1], [2]])], ids=["dict", "list"]
+)
+def test_a_container_hidden_below_the_stand_in_depth_gets_a_verdict(inner: Any, version: str) -> None:
+    record = {"labels": [], "vocabulary": [_wrapped(inner, 70), _wrapped(0, 300)]}
+    reference = _raw_copy(record)
+    assert is_valid(record, "classification", version) is False
+    assert [(error.path, error.keyword) for error in iter_errors(record, "classification", version)] == [
+        (error.path, error.keyword) for error in iter_errors(reference, "classification", version)
+    ]
