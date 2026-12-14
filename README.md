@@ -65,8 +65,8 @@ oatschema.to_json_data(record)  # {"labels": [{"label": "cat", "score": 0.100000
 ```
 
 - numpy bool, integer and floating scalars and arrays become `bool`, `int`, `float` and lists, and numpy `str_` values and str arrays (dtype `U`, or `StringDType`) become `str`. A float32 becomes the float with the same value: `0.10000000149011612`, not `0.1`, which is a different number.
-- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value, which must have the member's own type: a `str` member whose value is an int is refused. A `bool` stays a `bool`.
-- Tuples, and subclasses of `dict` and `list`, become dicts and lists. A mapping keeps its own order, the one `json.dumps` uses. Property names that subclass `str`, such as numpy `str_`, become `str`.
+- Subclasses of `str`, `int` and `float`, such as `IntEnum` and `StrEnum` members, become their plain value. An enum member becomes its value only if that value is the member's own `str`, `int` or `float`, so that it has one JSON form; one whose value differs, such as a `str` member whose value is an int or another str, is refused. A `bool` stays a `bool`.
+- Tuples, and subclasses of `dict` and `list`, become dicts and lists. Each keeps its own order, the one `json.dumps` uses. Property names that subclass `str`, such as numpy `str_`, become `str`.
 
 Nothing else changes type, and nothing is rounded. **A value with no exact JSON form is refused, never coerced:** a `Decimal`, `datetime`, `date`, `UUID`, `bytes`, `set` or complex number, a numpy `longdouble` wider than a `float` (where it is the same size as a `float`, it converts) or a `datetime64`, a masked or object array, a property name that isn't a str, or a record that contains itself. `to_json_data` raises `TypeError`, naming the value's path and type, and an array's dtype:
 
@@ -177,7 +177,7 @@ A rejected record raises `oatschema.ValidationError`. The result is always valid
 - `version` must be exact: `"0.9.0"`, never `"0.8"` or `"latest"`.
 - A name that exists in no bundled version raises `ValueError`. A version that isn't bundled, or that lacks the schema, raises `LookupError`.
 - `check_formats=False` turns off checking of `format` (`date-time`, `uri`). It is keyword-only, and must be `True` or `False`.
-- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't [JSON data](#records-are-json-data). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get.
+- Arguments of the wrong type raise `TypeError`, naming the expected call: a name that isn't a str, a version that is neither a str nor `None`, or a record that isn't [JSON data](#records-are-json-data). So does a record passed after the schema name, as in `validate(name, record)`, which should be `validate(record, name)`. A record that is JSON data but not an object, such as a list or `None`, is reported as invalid, not as a `TypeError`. So is a record nested to any depth, with the errors a shallow one would get. One limit: on Python 3.11 to 3.13, in a thread whose stack you made smaller than the default (with `threading.stack_size`), a record nested thousands of levels deep can crash the interpreter, as `json.dumps` can.
 - Without the `validate` extra, the validation functions raise `ImportError`, naming the extra to install.
 
 ## Versions

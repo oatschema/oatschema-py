@@ -898,3 +898,138 @@ def test_a_surrogate_is_found_wherever_the_record_is_split_into_chunks(before: i
     for text in ("a" * before + "\ud800", "a" * before + "\ud800" + "b" * 70_000):
         record = {"labels": [{"label": "cat"}], "vocabulary": ["x" * before, text]}
         assert is_valid(record, "classification") is False
+
+
+def test_a_very_deep_record_gets_a_verdict_at_a_raised_recursion_limit() -> None:
+    script = """
+import sys
+sys.setrecursionlimit(1_000_000)
+import oatschema
+deep = []
+inner = deep
+for _ in range(200_000):
+    inner.append([])
+    inner = inner[0]
+record = {"labels": [], "attributes": {"k": deep}}
+print(oatschema.is_valid(record, "classification"))
+print(len(list(oatschema.iter_errors(record, "classification"))) > 0)
+for call in (oatschema.validate, oatschema.check_numbers):
+    try:
+        call(record, "classification")
+    except oatschema.ValidationError:
+        print("invalid")
+print(type(oatschema.to_json_data(record)).__name__)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=600)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.split() == ["False", "True", "invalid", "invalid", "dict"]
+
+
+def _member(base: type, own: Any, value: Any) -> Any:
+    def make(cls: Any, *args: Any) -> Any:
+        member: Any = base.__new__(cls, own)
+        member._value_ = value
+        return member
+
+    return cast(Any, Enum)("Odd" + base.__name__.title(), {"__new__": make, "M": ()}, type=base).M
+
+
+ONE_FORM_CASES = [
+    pytest.param(str, "ok", "\ud800", id="str-surrogate-value"),
+    pytest.param(str, "\ud800", "ok", id="str-surrogate-text"),
+    pytest.param(str, "cat", "dog", id="str"),
+    pytest.param(int, 0, 5, id="int"),
+    pytest.param(float, 0.0, -0.0, id="float-sign"),
+    pytest.param(float, 0.5, 0.25, id="float"),
+]
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+@pytest.mark.parametrize(("base", "own", "value"), ONE_FORM_CASES)
+def test_an_enum_member_whose_value_differs_from_itself_is_refused_everywhere(
+    base: type, own: Any, value: Any, version: str
+) -> None:
+    member = _member(base, own, value)
+    assert member.value == value or base is float
+    message = rf"an enum member whose value differs from the {base.__name__} it is, so it has no single JSON form"
+    with pytest.raises(TypeError, match=message):
+        to_json_data({"k": member})
+    for call in every_entry_point({"labels": [], "attributes": {"k": member}}, "classification", version):
+        with pytest.raises(TypeError, match="^the value at /attributes/k has type .*" + message):
+            call()
+    if base is str:
+        for call in (
+            lambda: to_json_data({"labels": [{member: "x"}]}),
+            *every_entry_point({"labels": [{member: "x"}]}, "classification", version),
+        ):
+            with pytest.raises(TypeError, match="^a property name in the object at /labels/0 has type .*" + message):
+                call()
+
+
+def test_an_enum_member_whose_value_is_itself_still_converts() -> None:
+    nan = _member(float, float("nan"), float("nan"))
+    converted = to_json_data([Speed.FAST, Count.ONE, Ratio.HALF, nan])
+    assert converted[:3] == [Speed.FAST.value, Count.ONE.value, Ratio.HALF.value]
+    assert converted[3] != converted[3]
+    assert [type(item) for item in converted] == [str, int, float, float]
+
+
+class Reversed(list[Any]):
+    def __iter__(self) -> Any:
+        return reversed(list(list.__iter__(self)))
+
+
+class ReversedPair(tuple[Any, ...]):
+    def __iter__(self) -> Any:
+        return reversed(tuple(tuple.__iter__(self)))
+
+
+def test_to_json_data_reads_a_list_or_tuple_subclass_as_json_dumps_does() -> None:
+    for value in (Reversed(["a", "b"]), ReversedPair(("a", "b")), Reversed([["a", "b"], ReversedPair((1, 2))])):
+        assert json.dumps(to_json_data({"k": value})) == json.dumps({"k": value})
+    record = {"labels": [], "vocabulary": Reversed(["a", "b"])}
+    assert (
+        to_json_data(record)
+        == check_numbers(record, "classification").record
+        == {"labels": [], "vocabulary": ["b", "a"]}
+    )
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_validators_read_what_a_list_subclass_holds_not_what_it_iterates(version: str) -> None:
+    class Hiding(list[Any]):
+        def __iter__(self) -> Any:
+            return iter([item for item in list.__iter__(self) if not isinstance(item, Decimal)])
+
+    record = {"labels": [], "vocabulary": Hiding(["a", Decimal("1")])}
+    for call in validators(record, "classification", version):
+        with pytest.raises(TypeError, match="^the value at /vocabulary/1 has type decimal.Decimal"):
+            call()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_validators_find_a_surrogate_a_list_subclass_hides(version: str) -> None:
+    class Masked(list[Any]):
+        def __getitem__(self, index: Any) -> Any:
+            return "ok"
+
+    class Empty(list[Any]):
+        def __len__(self) -> int:
+            return 0
+
+    for kind in (Masked, Empty):
+        record: dict[str, Any] = {"labels": [], "vocabulary": kind(["\ud800"])}
+        assert is_valid(record, "classification", version) is False
+        with pytest.raises(ValidationError, match="unpaired surrogate"):
+            validate(record, "classification", version)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_an_enum_member_whose_value_is_a_bool_gives_its_true_reason(version: str) -> None:
+    member = _member(int, 1, True)
+    message = "an enum member that is a int but whose value is of type bool, so it has no single JSON form"
+    with pytest.raises(TypeError, match=message):
+        to_json_data([member])
+    for call in every_entry_point({"labels": [], "attributes": {"k": member}}, "classification", version):
+        with pytest.raises(TypeError, match=message):
+            call()

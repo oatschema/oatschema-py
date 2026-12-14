@@ -6,6 +6,7 @@ import hashlib
 import math
 import pickle
 import re
+import sys
 from collections.abc import Iterator
 from enum import Enum
 from functools import lru_cache
@@ -30,6 +31,8 @@ _DAYS_IN_MONTH = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 _ENCODED_SURROGATE = re.compile(rb"\xed[\xa0-\xbf][\x80-\xbf]")
 _SCALAR_TYPES = frozenset({float, int, bool, type(None)})
 _MAX_SCAN_DEPTH = 2048
+_PICKLE_DEPTH_FOLLOWS_RECURSION_LIMIT = sys.version_info < (3, 12)
+_PICKLE_SAFE_RECURSION_LIMIT = 5000
 _SURROGATE_MESSAGE = "… contains an unpaired surrogate, which RFC 7493 does not allow in JSON text"
 _TOO_DEEP = "Recursion limit reached"
 STAND_IN_DEPTH = 64
@@ -113,8 +116,10 @@ def _surrogates(record: Any) -> Iterator[tuple[str | int, ...]]:
                 if isinstance(key, str) and not _well_formed(key):
                     yield (*path, key)
                 stack.append((item, (*path, key)))
-        elif isinstance(value, (list, tuple)) and not _SCALAR_TYPES.issuperset(map(type, value)):
-            stack.extend(((value[index], (*path, index)) for index in range(len(value) - 1, -1, -1)))
+        elif isinstance(value, (list, tuple)):
+            items = list(list.__iter__(value) if isinstance(value, list) else tuple.__iter__(value))
+            if not _SCALAR_TYPES.issuperset(map(type, items)):
+                stack.extend(((items[index], (*path, index)) for index in range(len(items) - 1, -1, -1)))
 
 
 class _PlainPickler(pickle.Pickler):
@@ -145,8 +150,11 @@ def _scanned(record: Any) -> bool | None:
     """Pickle ``record``, keeping nothing, if it holds only exact built-in types and no cycle.
 
     Returns whether the pickle may hold an unpaired surrogate, or ``None`` if ``record`` holds something else
-    (a subclass, an enum, a ``Decimal``, a cycle) or is too deep to pickle.
+    (a subclass, an enum, a ``Decimal``, a cycle) or is too deep to pickle. Before Python 3.12, pickle nests as deep
+    as the recursion limit allows, so above a limit that every default thread stack can hold, it isn't tried.
     """
+    if _PICKLE_DEPTH_FOLLOWS_RECURSION_LIMIT and sys.getrecursionlimit() > _PICKLE_SAFE_RECURSION_LIMIT:
+        return None
     try:
         scan, pickler = _PICKLERS.pop()
     except IndexError:

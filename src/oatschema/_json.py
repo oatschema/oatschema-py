@@ -93,13 +93,25 @@ def _enum_value(value: Enum) -> Any:
         inner = following
     base = next((kind for kind in _ENUM_VALUES if isinstance(value, kind)), None)
     if base is not None and type(inner) is base:
-        return inner
-    if base is not None and type(inner) in _ENUM_VALUES:
+        if _same_plain(base, inner, value):
+            return inner
+        raise NoJSONForm(
+            f"an enum member whose value differs from the {base.__name__} it is, so it has no single JSON form"
+        )
+    if base is not None:
         raise NoJSONForm(
             f"an enum member that is a {base.__name__} but whose value is of type {type(inner).__name__}, "
             "so it has no single JSON form"
         )
     raise NoJSONForm
+
+
+def _same_plain(base: type, value: Any, member: Any) -> bool:
+    if base is float:
+        return float.__repr__(value) == float.__repr__(float.__float__(member))
+    if base is int:
+        return bool(value == int.__int__(member))
+    return bool(value == str.__str__(member))
 
 
 def _refuse(value: Any) -> Any:
@@ -235,10 +247,12 @@ class _Frame:
             items = dict.items(source) if raw else mapping_items(source)
             self.size = len(items)
             self.entries = iter(items)
-        elif isinstance(source, list):
+        elif type(source) is list or (raw and isinstance(source, list)):
             self.entries = enumerate(list.__iter__(source))
-        else:
+        elif type(source) is tuple or raw:
             self.entries = enumerate(tuple.__iter__(source))
+        else:
+            self.entries = enumerate(source)
 
     def path(self) -> tuple[str | int, ...]:
         slots: list[Any] = []
@@ -330,8 +344,9 @@ def to_json_data(record: Any) -> Any:
     - numpy ``str_``, to ``str``;
     - numpy bool, integer, floating and str arrays (dtype ``U``, and ``StringDType``), to lists;
     - subclasses of ``str``, ``int`` and ``float``, such as ``IntEnum`` and ``StrEnum`` members, to their plain value
-      (an enum member becomes its value, which must have the member's own type);
-    - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists, keeping each mapping's own order;
+      (an enum member becomes its value, which must be the member's own plain value);
+    - tuples, and subclasses of ``dict``, ``list`` and ``tuple``, to dicts and lists, keeping each one's own order,
+      as ``json.dumps`` reads it;
     - property names whose type is a subclass of ``str``, such as numpy ``str_``, to ``str``.
 
     Nothing changes type otherwise, and nothing is rounded. NaN and infinities are floats, so they stay as they are:
@@ -340,8 +355,8 @@ def to_json_data(record: Any) -> Any:
     Raises:
         TypeError: a value or property name has no exact JSON form, such as a ``Decimal``, a ``datetime``,
             a ``set``, ``bytes``, a numpy ``longdouble`` wider than a ``float``, a ``datetime64``, a masked or
-            object array, a str enum member whose value is an int, an int property name, or a value that contains
-            itself. The message gives its path and type.
+            object array, an enum member whose value isn't its own plain value, an int property name, or a value
+            that contains itself. The message gives its path and type.
     """
     return _walk(record, convert_value, convert_key, strict=False)
 
