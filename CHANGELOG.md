@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.0.2 (unreleased)
+
+No schema changes: the bundled schema versions are still 0.4.0 to 0.9.0. The pin is still `oatschema[validate]>=0.9.0.0,<0.10`, or `>=0.9.0.2,<0.10` to use `to_json_data`. A few records that were accepted before now raise `TypeError`, listed under "Breaking", because every entry point now agrees on what JSON data is.
+
+### Added
+
+- `to_json_data(record)` returns a copy of a record as plain JSON data (`dict`, `list`, `str`, `int`, `float`, `bool` and `None`), and keeps every value exactly. It converts numpy bool, integer, floating and str scalars and arrays, subclasses of `str`, `int` and `float` (enums included), tuples, subclasses of `dict` and `list`, and property names that subclass `str`. A float32 becomes the float with its exact value, `0.10000000149011612`, never `0.1`. A value with no exact JSON form, such as a `Decimal`, a `datetime`, a `set`, a numpy `longdouble` or an int property name, raises `TypeError`, naming its path and type. It needs neither numpy nor the `validate` extra. The README's new section, "Records are JSON data", states the contract.
+
+### Breaking
+
+- `validate`, `is_valid` and `iter_errors` refuse a `Decimal` with `TypeError`, as `check_numbers` already did. They used to read it as a number, so a record could pass validation and then fail to be written as JSON.
+- They also refuse an enum member that isn't also a `str`, `int` or `float`, as `check_numbers` did. They used to read its value. `IntEnum` and `StrEnum` members are still read as their values.
+- `is_valid` raises `TypeError` for a value that isn't JSON data, wherever it is in the record. Before, such a value in a list or object that a keyword checks, such as numpy floats in an embedding's `vector`, could make it return `False` while `validate` raised `TypeError`.
+- A record that contains itself raises `TypeError` from all four. Before, `is_valid` returned `False`, and `validate` raised `ValidationError` if it found another error first.
+- `validate`, `is_valid` and `iter_errors` raise `TypeError` for a value that isn't JSON data before they report any error in the record, an unpaired surrogate included.
+- `check_numbers` returns plain JSON data. It converts a tuple to a list, a subclass of `dict` or `list` to a dict or list, and a subclass of `str`, `int` or `float` (enums included) to its plain value, and lists each in `converted`. Before, it kept tuples and enums as they were and refused other subclasses with `TypeError`. It now refuses numpy object arrays, which it used to convert, and converts numpy str arrays, which it used to refuse.
+
+### Changed
+
+- Every `TypeError` for a record that isn't JSON data gives the value's path and type. For a value with an exact JSON form, such as a numpy float32 or a subclass of `str`, `validate`, `is_valid` and `iter_errors` say to convert the record with `to_json_data`, never that the value isn't JSON data. For a value with none, every entry point says it has no exact JSON form. No message quotes jsonschema-rs's `Unsupported type` text any more.
+- Before `validate`, `is_valid` and `iter_errors` report an invalid record, they check each of its values, so that the verdict doesn't depend on which values jsonschema-rs happened to read.
+
 ## 0.9.0.1 (2026-11-17)
 
 No schema changes: the bundled schema versions are still 0.4.0 to 0.9.0. Nothing breaks. Every record gets the same verdict as in 0.9.0.0, and `check_numbers` drops, converts, warns and raises exactly as before, except for the deep records below, which used to raise `TypeError`. The pin is still `oatschema[validate]>=0.9.0.0,<0.10`.

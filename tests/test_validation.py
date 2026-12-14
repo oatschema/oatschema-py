@@ -443,7 +443,7 @@ def test_records_that_are_not_json_raise_type_error(record: Any) -> None:
         lambda: validator.iter_errors(record),
     ]
     for call in calls:
-        with pytest.raises(TypeError, match="the record must be JSON data") as caught:
+        with pytest.raises(TypeError, match="has no exact JSON form") as caught:
             call()
         assert caught.value.__cause__ is None
         assert not isinstance(caught.value, ValueError)
@@ -549,13 +549,14 @@ def test_every_unpaired_surrogate_is_reported() -> None:
 
 
 def test_surrogate_in_a_type_the_fast_scan_cannot_read_is_found() -> None:
-    assert is_valid({"labels": [], "producer": StrSubclass("\ud800")}, "classification") is False
-    with pytest.raises(TypeError, match="JSON data"):
-        is_valid({"labels": [], "producer": StrSubclass("fine")}, "classification")
+    record = {"labels": [], "producer": StrSubclass("\ud800")}
+    with pytest.raises(TypeError, match="to_json_data"):
+        is_valid(record, "classification")
+    assert is_valid(oatschema.to_json_data(record), "classification") is False
 
 
-def test_surrogate_in_a_plain_enum_is_found() -> None:
-    class Text(Enum):
+def test_surrogate_in_a_str_enum_is_found() -> None:
+    class Text(str, Enum):
         LONE = "\ud800"
 
     record = {"labels": [{"label": "x", "attributes": {"n": Text.LONE}}]}
@@ -579,5 +580,6 @@ def test_surrogate_scan_ends_on_cyclic_and_deep_records() -> None:
     deep: list[Any] = []
     for _ in range(100_000):
         deep = [deep]
-    for record in (cyclic, deep):
-        assert not is_valid(record, "classification")
+    with pytest.raises(TypeError, match="contains itself"):
+        is_valid(cyclic, "classification")
+    assert not is_valid(deep, "classification")

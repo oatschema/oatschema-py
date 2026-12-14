@@ -11,16 +11,26 @@ from operator import itemgetter
 from collections.abc import Iterator
 from typing import Any, Literal, NamedTuple
 
+from oatschema._json import (
+    NoJSONForm,
+    bad_key,
+    convert_key,
+    convert_value,
+    duplicate_keys,
+    format_path,
+    no_json_form,
+    shorten,
+    to_json_data,
+)
 from oatschema._schemas import SchemaName, check_arguments, get_schema
 from oatschema._validation import (
     ValidationError,
     Validator,
+    _Admitted,
     check_formats_argument,
     compile_schema,
-    format_path,
     has_surrogate,
     lookup,
-    shorten,
 )
 
 MAX_NUMBER = 9007199254740991
@@ -31,13 +41,11 @@ _BOUND_KEYWORDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiv
 _NOT_FINITE = "not a finite number"
 _OUT_OF_RANGE = f"outside ±{MAX_NUMBER}"
 _OUT_OF_BOUNDS = "outside the bounds of this field"
-_NOT_JSON = "check_numbers found a value with no exact JSON form"
 _REPORTED_DROPS = 5
-_NOT_STR_KEY = f"the record must be JSON data: a property name is not a str: {_NOT_JSON}"
 _EXCLUSIVE = frozenset({"exclusiveMinimum", "exclusiveMaximum"})
 _TEXT_TYPES = frozenset({str, bool, type(None)})
 _NUMBER_TYPES = frozenset({int, float})
-_EXACT_TYPES = frozenset({dict, list, tuple, str, int, float, bool, type(None)})
+_PLAIN_CONTAINERS = frozenset({dict, list})
 _NEGATIVE_ZERO = -(2**63)
 _WIDE = 16
 _FOLLOWED_MAPS = frozenset({"properties", "$defs"})
@@ -292,7 +300,7 @@ class _Planner:
 
 
 class _Frame:
-    __slots__ = ("base", "entries", "holder", "original", "parent", "plain", "result", "slot")
+    __slots__ = ("base", "entries", "original", "parent", "plain", "result", "slot")
 
     def __init__(self, original: Any, plain: Any, parent: "_Frame | None", slot: Any, base: _Path = ()) -> None:
         self.original = original
@@ -300,9 +308,8 @@ class _Frame:
         self.parent = parent
         self.slot = slot
         self.base = base
-        self.holder: Any = None if parent is None else parent.result
         self.result: Any = {} if isinstance(plain, dict) else []
-        self.entries = iter(plain.items()) if isinstance(plain, dict) else enumerate(plain)
+        self.entries = iter(dict.items(plain)) if isinstance(plain, dict) else enumerate(plain)
 
     def path(self) -> _Path:
         slots = []
@@ -319,7 +326,16 @@ class _Frame:
             self.result.append(value)
 
     def finish(self) -> Any:
-        return tuple(self.result) if isinstance(self.plain, tuple) else self.result
+        if isinstance(self.result, dict) and len(self.result) != dict.__len__(self.plain):
+            raise duplicate_keys(self.path(), self.original)
+        return self.result
+
+    def changed(self) -> bool:
+        return self.plain is not self.original or type(self.plain) not in _PLAIN_CONTAINERS
+
+
+class _Cycle(Exception):
+    pass
 
 
 class _Walk:
@@ -328,26 +344,25 @@ class _Walk:
         self.out_of_range: list[_Bad] = []
         self.out_of_bounds: list[_Bad] = []
         self.merged_bounds = False
-        self.foreign = False
 
     def visit(self, value: Any, plan: _Plan, path: _Location, parent: dict[Any, Any] | None, key: Any) -> Any:
-        plain = _plain(value)
+        plain = _plain(value, path)
         if isinstance(plain, (dict, list, tuple)) and plan.empty:
             checked: Any = self.visit_free(plain, plan, _resolve(path))
         elif isinstance(plain, dict):
             checked = self.visit_object(plain, plan, _resolve(path))
         elif isinstance(plain, (list, tuple)):
             checked = self.visit_array(plain, plan, _resolve(path))
-        elif isinstance(plain, (int, float)) and not isinstance(plain, bool):
+        elif type(plain) is int or type(plain) is float:
             checked = self.visit_number(plain, value, plan, path, parent, key)
-        elif plain is None or isinstance(plain, (str, bool)):
-            checked = plain
         else:
-            raise TypeError(f"the record must be JSON data (dict, list, str, int, float, bool or None): {_NOT_JSON}")
-        if plain is not value or (checked is not plain and isinstance(plain, (int, float))):
+            checked = plain
+        if (
+            plain is not value
+            or (checked is not plain and type(plain) in _NUMBER_TYPES)
+            or (isinstance(plain, (dict, list, tuple)) and type(plain) not in _PLAIN_CONTAINERS)
+        ):
             self.converted.append(_Change(path, value, checked))
-        if type(checked) not in _EXACT_TYPES:
-            self.foreign = True
         return checked
 
     def visit_object(self, value: dict[Any, Any], plan: _Plan, path: _Path) -> dict[Any, Any]:
@@ -360,11 +375,9 @@ class _Walk:
             return dict(value)
         result: dict[Any, Any] = {}
         known = plan.known
-        for key, item in value.items():
+        for key, item in dict.items(value):
             if type(key) is not str:
-                if not isinstance(key, str):
-                    raise TypeError(_NOT_STR_KEY)
-                self.foreign = True
+                key = _key(key, path)
             child = known.get(key) or plan.child(key)
             kind = type(item)
             if kind is float:
@@ -382,16 +395,17 @@ class _Walk:
                 result[key] = self.visit_object(item, child, (*path, key))
                 continue
             result[key] = self.visit(item, child, (*path, key), result, key)
+        if len(result) != dict.__len__(value):
+            raise duplicate_keys(path, value)
         return result
 
-    def visit_array(self, value: list[Any] | tuple[Any, ...], plan: _Plan, path: _Path) -> list[Any] | tuple[Any, ...]:
+    def visit_array(self, value: list[Any] | tuple[Any, ...], plan: _Plan, path: _Path) -> list[Any]:
         child = plan.item(0)
         if not plan.positional:
             if child.keeps_all(value):
-                return tuple(value) if isinstance(value, tuple) else list(value)
+                return list(value)
             if child.keeps_objects(value):
-                copied = list(map(dict, value))
-                return tuple(copied) if isinstance(value, tuple) else copied
+                return list(map(dict, value))
         result: list[Any] = []
         append = result.append
         for index, item in enumerate(value):
@@ -403,7 +417,7 @@ class _Walk:
                 append(item)
             else:
                 append(self.visit(item, child, (*path, index), None, None))
-        return tuple(result) if isinstance(value, tuple) else result
+        return result
 
     def visit_free(self, value: dict[Any, Any] | list[Any] | tuple[Any, ...], plan: _Plan, path: _Path) -> Any:
         frames = [_Frame(value, value, None, None, path)]
@@ -412,25 +426,23 @@ class _Walk:
             frame = frames[-1]
             for slot, item in frame.entries:
                 if isinstance(frame.result, dict) and type(slot) is not str:
-                    if not isinstance(slot, str):
-                        raise TypeError(_NOT_STR_KEY)
-                    self.foreign = True
+                    slot = _key(slot, _Where(frame))
                 if plan.keeps(item):
                     frame.place(slot, item)
                     continue
-                plain = _plain(item)
+                plain = _plain(item, _Where(frame, slot))
                 if not isinstance(plain, (dict, list, tuple)):
                     parent = frame.result if isinstance(frame.result, dict) else None
                     frame.place(slot, self.visit(item, plan, _Where(frame, slot), parent, slot))
                     continue
                 if not isinstance(plain, dict) and plan.keeps_all(plain):
-                    copied = tuple(plain) if isinstance(plain, tuple) else list(plain)
-                    if plain is not item:
+                    copied = list(plain)
+                    if plain is not item or type(plain) is not list:
                         self.converted.append(_Change(_Where(frame, slot), item, copied))
                     frame.place(slot, copied)
                     continue
                 if id(plain) in open_containers or id(item) in open_containers:
-                    raise TypeError("the record must be JSON data: it contains itself")
+                    raise _Cycle
                 child = _Frame(item, plain, frame, slot)
                 frame.place(slot, child.result)
                 frames.append(child)
@@ -442,9 +454,7 @@ class _Walk:
                 open_containers.discard(id(frame.plain))
                 open_containers.discard(id(frame.original))
                 finished = frame.finish()
-                if frame.holder is not None and finished is not frame.result:
-                    frame.holder[frame.slot] = finished
-                if frame.plain is not frame.original:
+                if frame.changed():
                     self.converted.append(_Change(_Where(frame), frame.original, finished))
                 if not frames:
                     return finished
@@ -516,21 +526,20 @@ def _within_bounds(value: int | float, schema: dict[str, Any]) -> bool:
     )
 
 
-def _plain(value: Any) -> Any:
-    numpy = sys.modules.get("numpy")
-    if numpy is None or not isinstance(value, (numpy.generic, numpy.ndarray)):
+def _plain(value: Any, path: _Location) -> Any:
+    if isinstance(value, (dict, list, tuple)):
         return value
-    if isinstance(value, numpy.ndarray):
-        if isinstance(value, numpy.ma.MaskedArray) or value.dtype.kind not in "biufO":
-            return value
-        return value.tolist()
-    if isinstance(value, (numpy.datetime64, numpy.timedelta64)):
-        return value
-    if isinstance(value, (numpy.bool_, numpy.integer, numpy.floating, numpy.str_)):
-        item = value.item()
-        if type(item) in (bool, int, float, str):
-            return item
-    return value
+    try:
+        return convert_value(value)
+    except NoJSONForm:
+        raise no_json_form(_resolve(path), value) from None
+
+
+def _key(key: Any, path: _Location) -> str:
+    try:
+        return convert_key(key)
+    except NoJSONForm as error:
+        raise bad_key(_resolve(path), key, error) from None
 
 
 def _describe(value: Any) -> str:
@@ -617,10 +626,8 @@ def _keyword(schema_path: Any) -> Any:
     return next((part for part in reversed(schema_path) if isinstance(part, str)), "")
 
 
-def _bound_paths(record: Any, validator: Validator, *, foreign: bool) -> set[_Path]:
-    bounds = (
-        None if foreign else _bounds_validator(validator.schema_name, validator.schema_version, validator.check_formats)
-    )
+def _bound_paths(record: Any, validator: Validator) -> set[_Path]:
+    bounds = _bounds_validator(validator.schema_name, validator.schema_version, validator.check_formats)
     if bounds is not None and not has_surrogate(record):
         try:
             errors = bounds.iter_errors(record)
@@ -628,13 +635,12 @@ def _bound_paths(record: Any, validator: Validator, *, foreign: bool) -> set[_Pa
             pass
         else:
             return {tuple(error.instance_path) for error in errors if _keyword(error.schema_path) in _BOUND_KEYWORDS}
-    return {error.path for error in validator.iter_errors(record) if error.keyword in _BOUND_KEYWORDS}
+    errors = validator._admitted_iter_errors(_Admitted.plain(record))
+    return {error.path for error in errors if error.keyword in _BOUND_KEYWORDS}
 
 
-def _drop_overlay_bounds(
-    record: Any, validator: Validator, on_bad_number: str, dropped: list[_Bad], *, foreign: bool
-) -> None:
-    for path in sorted(_bound_paths(record, validator, foreign=foreign), key=len, reverse=True):
+def _drop_overlay_bounds(record: Any, validator: Validator, on_bad_number: str, dropped: list[_Bad]) -> None:
+    for path in sorted(_bound_paths(record, validator), key=len, reverse=True):
         parent, value = _value_at(record, path)
         holder = parent if isinstance(parent, dict) else None
         _drop(_Bad(path, value, _OUT_OF_BOUNDS, holder, path[-1] if path else None), on_bad_number, validator, dropped)
@@ -642,7 +648,7 @@ def _drop_overlay_bounds(
 
 def _failure(checked: Any, validator: Validator, dropped: list[_Bad]) -> ValidationError | None:
     try:
-        validator.validate(checked)
+        validator._admitted_validate(_Admitted.plain(checked))
     except ValidationError as error:
         if not dropped:
             return error
@@ -668,8 +674,9 @@ def check_numbers(
     """Return a copy of ``record`` whose numbers are safe to write, validated against the schema ``name``.
 
     Values are never rounded, and ``record`` is not modified. Lossless conversions are made and listed in
-    ``converted``: numpy values to Python ones, ``-0.0`` to ``0.0``, a whole float in an ``integer`` field to an
-    int, and, from schema version 0.9.0, an int ``seed`` to its string form.
+    ``converted``: every conversion ``to_json_data`` makes (numpy values, subclasses of ``str``, ``int`` and
+    ``float``, enums, tuples), ``-0.0`` to ``0.0``, a whole float in an ``integer`` field to an int, and, from
+    schema version 0.9.0, an int ``seed`` to its string form. The new record is plain JSON data.
 
     A bad number is NaN, ±infinity, beyond ±9007199254740991 in any schema version, or outside its field's bounds.
     With ``on_bad_number="drop"``, a bad number under a property is removed, listed in ``dropped``, and reported
@@ -680,8 +687,8 @@ def check_numbers(
 
     Raises:
         ValidationError: the record is rejected, or isn't valid after the changes above.
-        TypeError: an argument has the wrong type, or ``record`` is not JSON data, such as a ``Decimal``, an ``Enum``
-            that is not also an int or str, or a numpy ``datetime64``.
+        TypeError: an argument has the wrong type, or a value in ``record`` has no exact JSON form, as for
+            ``to_json_data``.
         ValueError: ``on_bad_number`` is not ``"drop"`` or ``"raise"``, or ``name`` is not a schema.
         LookupError: ``version`` is not bundled, or does not contain ``name``.
     """
@@ -698,15 +705,19 @@ def check_numbers(
     validator = lookup(name, version, check_formats)
     planner = _planner(name, validator.schema_version)
     walk = _Walk()
-    checked = walk.visit(record, planner.top, (), None, None)
+    try:
+        checked = walk.visit(record, planner.top, (), None, None)
+    except _Cycle:
+        to_json_data(record)
+        raise TypeError("the record contains itself, so it has no JSON form") from None
     dropped: list[_Bad] = []
     for bad in walk.out_of_range:
         _drop(bad, on_bad_number, validator, dropped)
-    if not validator.is_valid(checked):
+    if not validator._admitted_is_valid(_Admitted.plain(checked)):
         for bad in walk.out_of_bounds:
             _drop(bad, on_bad_number, validator, dropped)
-        if planner.hidden_bounds or walk.merged_bounds or walk.foreign:
-            _drop_overlay_bounds(checked, validator, on_bad_number, dropped, foreign=walk.foreign)
+        if planner.hidden_bounds or walk.merged_bounds:
+            _drop_overlay_bounds(checked, validator, on_bad_number, dropped)
         failure = _failure(checked, validator, dropped)
         if failure is not None:
             raise failure
