@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0.2 (unreleased)
+## 0.9.0.2 (2026-12-15)
 
 No schema changes: the bundled schema versions are still 0.4.0 to 0.9.0. Use `>=0.9.0.2,<0.10` to call `to_json_data`. This release changes behaviour in a fourth-digit release: some records that were accepted before now raise `TypeError`, `check_numbers` converts more and lists more in `converted`, and every `TypeError` message for a record that isn't JSON data is reworded, as listed under "Breaking" and "Changed". Code that matches the old messages, or jsonschema-rs's `Unsupported type` text, needs changing.
 
