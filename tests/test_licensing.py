@@ -10,7 +10,7 @@ import pytest
 PROJECT = Path(__file__).resolve().parent.parent
 HEADER = "# SPDX-FileCopyrightText: 2026 The OATS Authors\n# SPDX-License-Identifier: Apache-2.0\n"
 HEADED_SUFFIXES = {".py", ".toml", ".yml", ".yaml"}
-HEADED_NAMES = {".gitignore"}
+HEADED_NAMES = {".gitignore", ".gitattributes"}
 
 
 def project_files() -> list[Path]:

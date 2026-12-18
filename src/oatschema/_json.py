@@ -137,8 +137,14 @@ def _array(value: Any) -> Any:
     if kind == "T" and hasattr(dtype, "na_object") and type(dtype.na_object) not in _SCALARS:
         raise NoJSONForm(f"whose missing-value marker has type {type_name(dtype.na_object)}, not a JSON type")
     if kind in "biuUT" or (kind == "f" and dtype.itemsize <= 8):
+        if dtype.type is numpy.longdouble:
+            value = numpy.ndarray.astype(value, numpy.float64, subok=False)
         return numpy.ndarray.tolist(value)
     raise NoJSONForm
+
+
+def _double(value: Any) -> float:
+    return float(sys.modules["numpy"].longdouble.__float__(value))
 
 
 def _numpy_converter(kind: type, numpy: Any) -> Callable[[Any], Any]:
@@ -146,9 +152,9 @@ def _numpy_converter(kind: type, numpy: Any) -> Callable[[Any], Any]:
         return _refuse if issubclass(kind, numpy.ma.MaskedArray) else _array
     if issubclass(kind, (numpy.datetime64, numpy.timedelta64)):
         return _refuse
-    if issubclass(kind, (numpy.bool_, numpy.integer, numpy.str_)) or (
-        issubclass(kind, numpy.floating) and numpy.dtype(kind).itemsize <= 8
-    ):
+    if issubclass(kind, numpy.floating) and numpy.dtype(kind).itemsize <= 8:
+        return _double if issubclass(kind, numpy.longdouble) else numpy.generic.item
+    if issubclass(kind, (numpy.bool_, numpy.integer, numpy.str_)):
         return numpy.generic.item  # type: ignore[no-any-return]
     return _refuse
 

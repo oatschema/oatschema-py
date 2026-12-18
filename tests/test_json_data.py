@@ -152,6 +152,12 @@ if np is not None:
     ]
     if np.dtype(np.longdouble).itemsize > 8:
         REFUSED += [np.longdouble(1.5), np.array([1.5], dtype=np.longdouble)]
+    else:
+        CONVERTIBLE += [
+            _case(np.longdouble(0.1), 0.1),
+            _case(np.array(np.longdouble(0.1)), 0.1),
+            _case(np.array([0.1, 0.25], dtype=np.longdouble), [0.1, 0.25]),
+        ]
     KEYS_CONVERTIBLE.append(np.str_("k"))
 
 
@@ -784,12 +790,81 @@ def test_an_array_with_no_exact_json_form_is_refused_naming_its_dtype(dtype: str
 def test_numpy_longdouble_is_converted_only_where_it_is_a_double() -> None:
     if np is None:
         pytest.skip("needs numpy")
-    value = np.longdouble(0.1)
+    values = [np.longdouble(0.1), np.array(np.longdouble(0.1)), np.array([[0.1]], dtype=np.longdouble)]
     if np.dtype(np.longdouble).itemsize <= 8:
-        assert to_json_data([value]) == [0.1]
+        converted = to_json_data(values)
+        assert_plain(converted)
+        assert converted == [0.1, 0.1, [[0.1]]]
+        assert json.loads(json.dumps(converted)) == converted
     else:
-        with pytest.raises(TypeError, match="numpy.longdouble, which has no exact JSON form"):
-            to_json_data([value])
+        for value in values:
+            with pytest.raises(TypeError, match=r"numpy\.(longdouble|ndarray of dtype float128), which has no exact"):
+                to_json_data([value])
+
+
+def numpy_values() -> list[Any]:
+    if np is None:
+        return []
+    kinds = [
+        np.dtype(kind)
+        for kind in (
+            *(np.bool_, np.byte, np.ubyte, np.short, np.ushort, np.intc, np.uintc, np.long, np.ulong),
+            *(np.longlong, np.ulonglong, np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16),
+            *(np.uint32, np.uint64, np.half, np.single, np.double, np.longdouble, np.str_),
+        )
+        if np.dtype(kind).kind != "f" or np.dtype(kind).itemsize <= 8
+    ]
+    dtypes = [dtype for index, dtype in enumerate(kinds) if not any(dtype is seen for seen in kinds[:index])]
+    dtypes += [dtype.newbyteorder() for dtype in dtypes if dtype.itemsize > 1 and dtype.kind != "U"]
+    if hasattr(np, "dtypes") and hasattr(np.dtypes, "StringDType"):
+        dtypes += [np.dtypes.StringDType(), np.dtypes.StringDType(na_object=None)]
+    values: list[Any] = []
+    for dtype in dtypes:
+        grid = np.ones((3, 2), dtype=dtype) if dtype.kind not in "UT" else np.full((3, 2), "a", dtype=dtype)
+        values += [
+            pytest.param(value, id=f"{dtype}-{dtype.char}-{shape}")
+            for shape, value in (
+                ("scalar", grid[0, 0]),
+                ("0d", grid[0, 0, ...]),
+                ("1d", grid[0]),
+                ("2d", grid),
+                ("strided", grid[::2, 1]),
+                ("subclass", grid.view(np.matrix)),
+            )
+            if isinstance(value, (np.generic, np.ndarray))
+        ]
+    values += [
+        pytest.param(type("Sub", (dtype.type,), {})(1.5), id=f"{dtype}-{dtype.char}-scalar-subclass")
+        for dtype in dtypes
+        if dtype.kind == "f" and dtype.isnative
+    ]
+    return values
+
+
+@pytest.mark.parametrize("value", numpy_values())
+@pytest.mark.parametrize("place", PLACES)
+def test_every_numpy_kind_and_size_becomes_plain_json_types(value: Any, place: Place) -> None:
+    expected = value.tolist() if isinstance(value, np.ndarray) else value.item()
+    record = place.build(value)
+    converted = to_json_data(record)
+    assert_plain(converted)
+    assert converted == place.build(expected)
+    assert json.loads(json.dumps(converted)) == converted
+    for version in VERSIONS:
+        try:
+            checked = check_numbers(record, place.name, version)
+        except ValidationError:
+            with pytest.raises(ValidationError):
+                check_numbers(converted, place.name, version)
+            continue
+        assert_plain(checked.record)
+        assert checked.record == check_numbers(converted, place.name, version).record
+        for call, plain_call in zip(
+            validators(record, place.name, version), validators(converted, place.name, version), strict=True
+        ):
+            with pytest.raises(TypeError, match="to_json_data"):
+                call()
+            plain_call()
 
 
 class Labelled(str, Enum):

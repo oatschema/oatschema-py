@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0.3 (unreleased)
+
+No schema changes: the bundled schema versions are still 0.4.0 to 0.9.0. The pin is still `oatschema[validate]>=0.9.0.0,<0.10`, or `>=0.9.0.2,<0.10` to call `to_json_data`.
+
+### Fixed
+
+- On platforms where numpy's `longdouble` is the same size as a `float`, such as Windows and macOS on Apple silicon, `to_json_data` and `check_numbers` returned a `longdouble` scalar, 0-d array or array as numpy `longdouble` values, not `float`s, so `json.dumps` could not write the result. They now return the `float` with the same value. A `longdouble` wider than a `float` is still refused, and `validate`, `is_valid` and `iter_errors` are unchanged.
+
 ## 0.9.0.2 (2026-12-15)
 
 No schema changes: the bundled schema versions are still 0.4.0 to 0.9.0. Use `>=0.9.0.2,<0.10` to call `to_json_data`. This release changes behaviour in a fourth-digit release: some records that were accepted before now raise `TypeError`, `check_numbers` converts more and lists more in `converted`, and every `TypeError` message for a record that isn't JSON data is reworded, as listed under "Breaking" and "Changed". Code that matches the old messages, or jsonschema-rs's `Unsupported type` text, needs changing.

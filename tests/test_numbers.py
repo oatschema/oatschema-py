@@ -325,14 +325,13 @@ def test_numpy_array_with_nan_rejects_the_record() -> None:
     [
         np.datetime64("2026-11-06T10:00:00", "ns"),
         np.timedelta64(5, "ns"),
-        np.longdouble(1.5),
         np.complex128(1 + 2j),
         np.array([1 + 2j]),
         np.array(["2026-11-06"], dtype="datetime64[ns]"),
         np.array([np.timedelta64(5, "ns")]),
-        np.array([np.longdouble(1.5)]),
         np.ma.masked_array([1.0, 2.0], mask=[True, False]),
-    ],
+    ]
+    + ([np.longdouble(1.5), np.array([np.longdouble(1.5)])] if np.dtype(np.longdouble).itemsize > 8 else []),
     ids=str,
 )
 def test_numpy_value_with_no_lossless_json_form_is_refused(value: Any) -> None:
